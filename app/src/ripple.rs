@@ -17,12 +17,12 @@ pub struct Ripple {
     rings: Vec<(Key, Instant)>,
 }
 
-fn center(key: &Key) -> (f32, f32) {
+pub fn center(key: &Key) -> (f32, f32) {
     (key.x + key.width / 2.0, key.y + 0.5)
 }
 
 /// Full-strength color for a position from 0 to 1 around the color wheel.
-fn rainbow(position: f32) -> Rgb {
+pub fn rainbow(position: f32) -> Rgb {
     [0.0, 2.0, 4.0].map(|shift| {
         let distance = ((position * 6.0 - shift + 3.0).rem_euclid(6.0) - 3.0).abs();
         ((2.0 - distance).clamp(0.0, 1.0) * 255.0) as u8

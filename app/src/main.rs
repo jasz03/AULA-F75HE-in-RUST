@@ -1,13 +1,19 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod auto_profiles;
 mod draft;
+mod front_app;
 mod gif_import;
+mod gif_library;
 mod key_state;
 mod keyboard_view;
 mod keys_screen;
 mod lighting_screen;
+mod music;
 mod profiles_screen;
 mod ripple;
+mod screen_sync;
+mod sound;
 mod theme;
 mod triggers_screen;
 mod ui;
@@ -34,6 +40,7 @@ fn main() -> eframe::Result {
     let folders = Folders {
         backups: project.join("backups"),
         profiles: project.join("profiles"),
+        gifs: project.join("gifs"),
     };
     // Two copies would mix up each other's answers from the keyboard.
     let lock = fs::create_dir_all(&folders.backups)
@@ -61,6 +68,9 @@ fn main() -> eframe::Result {
             theme::apply(&cc.egui_ctx);
             let (request_tx, request_rx) = mpsc::channel();
             let (event_tx, event_rx) = mpsc::channel();
+            let (app_tx, app_rx) = mpsc::channel();
+            let ctx = cc.egui_ctx.clone();
+            front_app::watch(app_tx, move || ctx.request_repaint());
             let ctx = cc.egui_ctx.clone();
             let config = Config {
                 backup_dir: folders.backups.clone(),
@@ -69,6 +79,8 @@ fn main() -> eframe::Result {
                 writable: ui::WRITABLE.to_vec(),
                 live: true,
                 pressed: key_state::pressed,
+                screen: screen_sync::colors,
+                listen: sound::listen,
             };
             thread::spawn(move || {
                 let _working = working;
@@ -83,7 +95,9 @@ fn main() -> eframe::Result {
                     },
                 );
             });
-            Ok(Box::new(ui::App::new(request_tx, event_rx, folders)))
+            Ok(Box::new(ui::App::new(
+                request_tx, event_rx, app_rx, folders,
+            )))
         }),
     );
     let _ = worker_done.recv_timeout(Duration::from_secs(20));

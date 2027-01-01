@@ -3,7 +3,9 @@
 use crate::{
     draft::{Draft, EffectColor, KeysDraft, Layer, TriggerDraft},
     gif_import::{Gif, KeyColors, MIN_DELAY},
+    music::Music,
     ripple::Ripple,
+    sound::Listener,
 };
 use device::{Backup, Error, Session, Transport};
 use protocol::{
@@ -25,8 +27,12 @@ const BATTERY_POLL: Duration = Duration::from_secs(60);
 /// effect after a few seconds of silence.
 const LIVE_REPEAT: Duration = Duration::from_millis(750);
 
-/// How often the ripple looks for pressed keys. Short enough to catch a quick tap.
-const KEY_CHECK: Duration = Duration::from_millis(10);
+/// How often an effect looks for pressed keys or new sound. Short enough to catch a quick
+/// tap.
+const INPUT_CHECK: Duration = Duration::from_millis(10);
+
+/// Music sync looks for a new sound device after this much silence.
+const LISTEN_AGAIN: Duration = Duration::from_secs(2);
 
 /// What the worker may do, and where it saves files.
 pub struct Config {
@@ -35,10 +41,14 @@ pub struct Config {
     pub hub_running: fn() -> bool,
     /// Only these tables can ever be written. Profiles hold the same ones.
     pub writable: Vec<Table>,
-    /// Allows GIF playback and the ripple over USB-C.
+    /// Allows GIF playback and the other live effects over USB-C.
     pub live: bool,
     /// Record numbers of the keys that are down. Asked only while the ripple runs.
     pub pressed: fn() -> Vec<usize>,
+    /// Key colors from the main screen. Asked only during screen sync.
+    pub screen: fn() -> io::Result<KeyColors>,
+    /// Listens to what the PC is playing. Used only during music sync.
+    pub listen: fn() -> io::Result<Listener>,
 }
 
 #[derive(Clone)]
@@ -53,10 +63,16 @@ pub enum Request {
     SaveProfile(String),
     Compare(PathBuf),
     RestoreFile(PathBuf),
+    /// Puts only the triggers and keys of a profile on the keyboard.
+    SwitchProfile(String),
     /// Plays until the next request.
     Play(Gif),
     /// Runs Dark Ripple until the next request.
     Ripple(EffectColor),
+    /// Follows the sound the PC plays until the next request.
+    Music(EffectColor),
+    /// Follows the colors of the main screen until the next request.
+    Screen,
     Stop,
 }
 
@@ -70,6 +86,7 @@ pub enum Event {
     /// The tables that were written.
     Restored(Result<Vec<Table>, String>),
     SavedProfile(Result<String, String>),
+    SwitchedProfile(String, Result<(), String>),
     /// The tables that differ from the keyboard.
     Compared(PathBuf, Result<Vec<Table>, String>),
     Playing,
@@ -261,6 +278,30 @@ fn restore<T: Transport>(session: &mut Session<T>, backup: &Backup) -> Result<Ve
     Ok(reports.iter().map(|report| report.table).collect())
 }
 
+/// What an automatic switch may write. Never the lighting, because the user wants colors
+/// stored only by a click on Apply.
+const AUTOMATIC: [Table; 4] = [
+    Table::GameMode,
+    Table::Keymap,
+    Table::FnKeymap,
+    Table::Actuation,
+];
+
+/// Writes only what differs. Nothing is written while a restore is needed.
+fn switch_profile<T: Transport>(
+    session: &mut Session<T>,
+    config: &Config,
+    name: &str,
+) -> Result<(), String> {
+    if session.halted() {
+        return Err(Error::Halted.to_string());
+    }
+    let profile = load(&config.profile_dir.join(format!("{name}.json")))?;
+    let allowed = AUTOMATIC.map(|table| config.writable.contains(&table).then_some(table));
+    let tables: Vec<Table> = allowed.into_iter().flatten().collect();
+    restore(session, &profile.only(&tables)).map(drop)
+}
+
 fn load(path: &Path) -> Result<Backup, String> {
     Backup::load(path).map_err(|error| error.to_string())
 }
@@ -348,23 +389,21 @@ fn play<T: Transport>(
     })
 }
 
-/// Runs Dark Ripple until a request arrives.
-fn run_ripple<T: Transport>(
+/// Runs an effect until a request arrives. `draw` is called often with the time and
+/// whether a frame is due, and returns the frame if it is.
+fn animate<T: Transport, D: FnMut(Instant, bool) -> io::Result<Option<KeyColors>>>(
     session: &mut Session<T>,
-    color: EffectColor,
-    pressed: fn() -> Vec<usize>,
     requests: &Receiver<Request>,
     emit: &mut impl FnMut(Event),
+    start: impl FnOnce() -> io::Result<D>,
 ) -> Option<Request> {
     live(session, emit, |session, mut colors| {
-        let mut ripple = Ripple::new(color, pressed());
+        let mut draw = start()?;
         let mut shown: Option<(KeyColors, Instant)> = None;
         loop {
             let now = Instant::now();
-            ripple.press(pressed(), now);
             let age = shown.as_ref().map(|(_, at)| now.duration_since(*at));
-            if age.is_none_or(|age| age >= MIN_DELAY) {
-                let frame = ripple.frame(now);
+            if let Some(frame) = draw(now, age.is_none_or(|age| age >= MIN_DELAY))? {
                 let same = shown.as_ref().is_some_and(|(last, _)| *last == frame);
                 if !same || age.is_none_or(|age| age >= LIVE_REPEAT) {
                     paint(&mut colors, &frame);
@@ -372,12 +411,61 @@ fn run_ripple<T: Transport>(
                     shown = Some((frame, now));
                 }
             }
-            match requests.recv_timeout(KEY_CHECK) {
+            match requests.recv_timeout(INPUT_CHECK) {
                 Err(RecvTimeoutError::Timeout) => {}
                 Ok(request) => return Ok(Some(request)),
                 Err(RecvTimeoutError::Disconnected) => return Ok(None),
             }
         }
+    })
+}
+
+/// Dark Ripple.
+fn ripple(
+    color: EffectColor,
+    pressed: fn() -> Vec<usize>,
+) -> impl FnMut(Instant, bool) -> io::Result<Option<KeyColors>> {
+    let mut ripple = Ripple::new(color, pressed());
+    move |now, due| {
+        ripple.press(pressed(), now);
+        Ok(due.then(|| ripple.frame(now)))
+    }
+}
+
+/// Music sync. Listens again after a silence, because the sound may now come from another
+/// device, such as headphones that were just plugged in.
+fn music(
+    color: EffectColor,
+    listen: fn() -> io::Result<Listener>,
+) -> io::Result<impl FnMut(Instant, bool) -> io::Result<Option<KeyColors>>> {
+    let mut listener = Some(listen()?);
+    let mut music = Music::new(color, Instant::now());
+    let mut heard = Instant::now();
+    Ok(move |now: Instant, due: bool| {
+        match listener.as_mut().map(|listener| listener()) {
+            Some(Ok(samples)) if !samples.is_empty() => {
+                music.hear(&samples);
+                heard = now;
+            }
+            Some(Err(_)) => listener = None,
+            _ => {}
+        }
+        if now.duration_since(heard) >= LISTEN_AGAIN {
+            listener = listen().ok();
+            heard = now;
+        }
+        Ok(due.then(|| music.frame(now)))
+    })
+}
+
+/// Screen sync. Goes dark while Windows hides the screen, for example when it is locked.
+fn screen(
+    colors: fn() -> io::Result<KeyColors>,
+) -> io::Result<impl FnMut(Instant, bool) -> io::Result<Option<KeyColors>>> {
+    colors()?;
+    Ok(move |_, due: bool| {
+        let dark = || vec![[0; 3]; keys().count()];
+        Ok(due.then(|| colors().unwrap_or_else(|_| dark())))
     })
 }
 
@@ -432,9 +520,20 @@ fn handle<T: Transport>(
                 load(&path).and_then(|backup| restore(session, &backup.only(&config.writable)));
             emit(Event::Restored(result));
         }
+        Some(Request::SwitchProfile(name)) => {
+            let result = switch_profile(session, config, &name);
+            emit(Event::SwitchedProfile(name, result));
+        }
         Some(Request::Play(gif)) => *next = play(session, &gif, requests, emit),
         Some(Request::Ripple(color)) => {
-            *next = run_ripple(session, color, config.pressed, requests, emit);
+            let start = || Ok(ripple(color, config.pressed));
+            *next = animate(session, requests, emit, start);
+        }
+        Some(Request::Music(color)) => {
+            *next = animate(session, requests, emit, || music(color, config.listen));
+        }
+        Some(Request::Screen) => {
+            *next = animate(session, requests, emit, || screen(config.screen));
         }
     }
     snapshot(session)

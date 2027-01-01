@@ -60,6 +60,8 @@ struct Notice {
 pub struct App {
     requests: Sender<Request>,
     events: Receiver<Event>,
+    /// Names of the apps that the user settles in.
+    apps: Receiver<String>,
     state: State,
     screen: Screen,
     lighting: LightingScreen,
@@ -68,19 +70,25 @@ pub struct App {
     profiles: ProfilesScreen,
     busy: bool,
     notice: Option<Notice>,
-    /// The GIF or ripple last started.
+    /// The live effect last started.
     live: Option<Request>,
     resume: Resume,
 }
 
 impl App {
-    pub fn new(requests: Sender<Request>, events: Receiver<Event>, folders: Folders) -> Self {
+    pub fn new(
+        requests: Sender<Request>,
+        events: Receiver<Event>,
+        apps: Receiver<String>,
+        folders: Folders,
+    ) -> Self {
         Self {
             requests,
             events,
+            apps,
             state: State::Searching,
             screen: Screen::Keyboard,
-            lighting: LightingScreen::new(),
+            lighting: LightingScreen::new(folders.gifs.clone()),
             triggers: TriggersScreen::default(),
             keys: KeysScreen::default(),
             profiles: ProfilesScreen::new(folders),
@@ -96,7 +104,7 @@ impl App {
     fn ask(&mut self, request: Request) {
         self.notice = None;
         self.resume = match &request {
-            Request::Play(_) | Request::Ripple(_) => {
+            Request::Play(_) | Request::Ripple(_) | Request::Music(_) | Request::Screen => {
                 self.live = Some(request.clone());
                 Resume::No
             }
@@ -112,6 +120,25 @@ impl App {
         let problem = result.is_err();
         let text = result.unwrap_or_else(|error| error);
         self.notice = Some(Notice { text, problem });
+    }
+
+    /// Switches to the profile of the app in front, once the keyboard is free.
+    fn switch_profile(&mut self) {
+        while let Ok(app) = self.apps.try_recv() {
+            self.profiles.auto.entered(app);
+        }
+        let free = match &self.state {
+            State::Connected(saved) => {
+                !self.busy
+                    && self.resume == Resume::No
+                    && !saved.needs_restore
+                    && saved.info.has_tested_firmware()
+            }
+            _ => false,
+        };
+        if free && let Some(profile) = self.profiles.auto.waiting.take() {
+            self.ask(Request::SwitchProfile(profile));
+        }
     }
 
     fn go_on(&mut self) {
@@ -159,12 +186,10 @@ impl App {
                 });
             }
             Event::AppliedLighting(result) => {
-                let worked = result.is_ok();
-                self.notify(applied(result));
-                if worked {
+                if result.is_ok() {
                     self.lighting.applied();
-                    self.explain_applied_gif();
                 }
+                self.notify(applied(result));
             }
             Event::AppliedTriggers(result) => {
                 if result.is_ok() {
@@ -199,6 +224,24 @@ impl App {
                     Ok(name) => Ok(format!("Profile \"{name}\" saved.")),
                     Err(error) => Err(format!("Profile not saved: {error}")),
                 });
+            }
+            Event::SwitchedProfile(name, result) => {
+                self.profiles.outdated();
+                let result = match result {
+                    Ok(()) => {
+                        let text = format!("Switched to the triggers and keys of \"{name}\".");
+                        self.profiles.auto.switched(name);
+                        Ok(text)
+                    }
+                    Err(error) => {
+                        // If this cannot be saved, it is still off until the next start.
+                        let _ = self.profiles.auto.failed();
+                        Err(format!(
+                            "Auto profiles are now off. Cannot use \"{name}\": {error}"
+                        ))
+                    }
+                };
+                self.notify(result);
             }
             Event::Compared(path, result) => match result {
                 Ok(differs) => self.profiles.compared(&path, differs),
@@ -406,44 +449,12 @@ impl App {
         });
     }
 
-    fn link(&self) -> Option<Link> {
-        match &self.state {
-            State::Connected(snapshot) => Some(snapshot.link),
-            _ => None,
-        }
-    }
-
-    /// The keyboard can store one frame only. The app keeps a moving GIF going, and one
-    /// that was paused stays still.
-    fn explain_applied_gif(&mut self) {
-        if self.lighting.open_animation().is_none() {
-            return;
-        }
-        let text = if self.resume != Resume::No {
-            "Applied. The GIF moves while this app is open. After that, one still frame stays."
-        } else if self.link() == Some(Link::Usb) {
-            "Applied. The keyboard stores one still frame. Press Play on keyboard to make it move."
-        } else {
-            "Applied. The keyboard stores one still frame. A moving GIF needs the USB-C cable."
-        };
-        self.notify(Ok(text.into()));
-    }
-
     fn apply(&mut self) {
-        if self.link() != Some(Link::Usb) {
-            self.lighting.pause_preview();
-        }
         self.ask(match self.screen {
             Screen::Lighting => Request::ApplyLighting(self.lighting.to_apply()),
             Screen::Triggers => Request::ApplyTriggers(self.triggers.draft.clone()),
             _ => Request::ApplyKeys(self.keys.draft.clone()),
         });
-        if self.screen == Screen::Lighting
-            && let Some((gif, true)) = self.lighting.open_animation()
-        {
-            self.live = Some(Request::Play(gif.clone()));
-            self.resume = Resume::AfterResult;
-        }
     }
 
     fn revert(&mut self) {
@@ -556,10 +567,15 @@ fn battery(snapshot: &Snapshot) -> String {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    /// Also runs while the window is minimized.
+    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
         while let Ok(event) = self.events.try_recv() {
             self.receive(event);
         }
+        self.switch_profile();
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let snapshot = match &self.state {
             State::Connected(snapshot) => Some(snapshot.clone()),
             _ => None,
@@ -617,7 +633,12 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{gif_import::Gif, worker};
+    use crate::{
+        auto_profiles::{AutoProfiles, Rule, Rules},
+        draft::EffectColor,
+        gif_import::Gif,
+        worker,
+    };
     use device::{Backup, MockKeyboard, Transport};
     use egui_kittest::{
         Harness,
@@ -637,6 +658,13 @@ mod tests {
     };
 
     const NONE: usize = usize::MAX;
+    /// Live effects other than GIFs, with their start buttons.
+    const LIVE: [(&str, &str); 3] = [
+        ("Dark Ripple", "Start Dark Ripple"),
+        ("Music", "Start music sync"),
+        ("Screen", "Start screen sync"),
+    ];
+
     /// The one key held down in the ripple test.
     static DOWN: AtomicUsize = AtomicUsize::new(NONE);
 
@@ -663,6 +691,7 @@ mod tests {
         harness: Harness<'static, App>,
         keyboard: Shared,
         backups: tempfile::TempDir,
+        apps: Sender<String>,
     }
 
     /// The window wired to a worker as in `main`, with a mock holding the tables read
@@ -687,10 +716,12 @@ mod tests {
 
         let (request_tx, request_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
+        let (apps, app_rx) = mpsc::channel();
         let backups = tempfile::tempdir().unwrap();
         let folders = Folders {
             backups: backups.path().to_owned(),
             profiles: backups.path().join("profiles"),
+            gifs: backups.path().join("gifs"),
         };
         let config = worker::Config {
             backup_dir: folders.backups.clone(),
@@ -701,6 +732,12 @@ mod tests {
             pressed: || match DOWN.load(Ordering::Relaxed) {
                 NONE => vec![],
                 key => vec![key],
+            },
+            screen: || Ok(vec![[9, 8, 7]; 80]),
+            listen: || {
+                // Whole turns of a 50 Hz tone.
+                let wave = |at: usize| (at as f32 * std::f32::consts::TAU / 960.0).sin() / 2.0;
+                Ok(Box::new(move || Ok((0..960).map(wave).collect())))
             },
         };
         let connected = keyboard.clone();
@@ -715,12 +752,13 @@ mod tests {
             .with_size([1120.0, 760.0])
             .build_eframe(|cc| {
                 theme::apply(&cc.egui_ctx);
-                App::new(request_tx, event_rx, folders)
+                App::new(request_tx, event_rx, app_rx, folders)
             });
         Window {
             harness,
             keyboard,
             backups,
+            apps,
         }
     }
 
@@ -748,6 +786,12 @@ mod tests {
                 index,
             )
             .unwrap()
+        }
+
+        /// Number of frames sent with this opcode.
+        fn frames_sent(&self, opcode: u8) -> usize {
+            let mock = self.keyboard.0.lock().unwrap();
+            mock.sent.iter().filter(|frame| frame[1] == opcode).count()
         }
 
         fn write_opcodes(&self) -> Vec<u8> {
@@ -833,7 +877,10 @@ mod tests {
 
         window.click("Lighting");
         window.wait_for("Off on this firmware.");
-        assert!(off(&window, "Start Dark Ripple"));
+        for (source, start) in LIVE {
+            window.click(source);
+            assert!(off(&window, start), "{start}");
+        }
 
         assert!(!off(&window, "Back up keyboard"));
         window.click("Back up keyboard");
@@ -919,13 +966,31 @@ mod tests {
                 frames: vec![vec![[1, 2, 3]; 80]; 110],
                 delays: vec![Duration::from_millis(100); 110],
             };
-            window.harness.state_mut().lighting.open_gif(&saved, gif);
-            window.click("One color");
+            let lighting = &mut window.harness.state_mut().lighting;
+            lighting.open_gif(&saved, gif);
+            (0..9).for_each(|red| lighting.used([red, 0, 0]));
             window.click("Back up keyboard");
             window.wait_for("Full backup saved");
+            for source in ["GIF", "Dark Ripple", "Music", "Screen"] {
+                window.click(source);
+                if source == "Dark Ripple" {
+                    window.click("One color");
+                }
+                for size in SIZES {
+                    window.harness.set_size(size);
+                    window.harness.run_steps(4);
+                    assert_tidy(&window, size);
+                }
+            }
+            let mut effect = saved.lighting.clone();
+            effect.mode = 1;
+            let draft = &mut window.harness.state_mut().lighting.draft;
+            draft.set_lighting(&saved.lighting, &effect);
+            draft.effect_color = Some(EffectColor::One([1, 2, 3]));
             for size in SIZES {
                 window.harness.set_size(size);
                 window.harness.run_steps(4);
+                window.harness.get_by_label("Pick");
                 assert_tidy(&window, size);
             }
         }
@@ -1099,6 +1164,84 @@ mod tests {
         window.wait_for("No changes to apply.");
     }
 
+    /// Clicks a slider at a share of its width.
+    fn drag_slider(window: &mut Window, label: &str, share: f32) {
+        let rect = window
+            .harness
+            .get_by_role_and_label(egui::Role::Slider, label)
+            .rect();
+        let to = egui::pos2(rect.left() + share * rect.width(), rect.center().y);
+        window.harness.drag_at(to);
+        window.harness.step();
+        window.harness.drop_at(to);
+        window.harness.run_steps(3);
+    }
+
+    #[test]
+    fn press_and_release_move_together_only_when_asked() {
+        let mut window = Window::lighting(|_| {});
+        window.click("Triggers");
+        window.click("Q");
+        window.click("W");
+        window.click("Rapid Trigger");
+        let saved = window.saved();
+        let keys = |window: &Window| {
+            let draft = &window.harness.state().triggers.draft;
+            [33, 34].map(|index| {
+                let key = draft.key(&saved.actuation, index);
+                (key.press, key.release)
+            })
+        };
+        assert_eq!(keys(&window), [(30, 30); 2]);
+        drag_slider(&mut window, "Press", 0.5);
+        let [(press, release), other] = keys(&window);
+        assert!(press > 100 && release == 30, "{press} {release}");
+        assert_eq!(other, (press, release));
+
+        window.click("Same press and release");
+        window.harness.run_steps(2);
+        assert_eq!(keys(&window), [(press, press); 2]);
+        drag_slider(&mut window, "Release", 0.2);
+        let [(press, release), other] = keys(&window);
+        assert!(press == release && press < 100, "{press} {release}");
+        assert_eq!(other, (press, release));
+        assert!(window.write_opcodes().is_empty());
+    }
+
+    #[test]
+    fn a_color_from_the_screen_paints_and_is_offered_again() {
+        let mut window = Window::lighting(|_| {});
+        window.harness.state_mut().lighting.color_at_mouse = || Some([1, 2, 3]);
+        let saved = window.saved();
+        let q = |window: &Window| {
+            let lighting = &window.harness.state().lighting;
+            lighting.colors_on_screen(&saved)[q()]
+        };
+        // A click on the button alone picks nothing.
+        window.click("Pick");
+        window.click("Q");
+        window.harness.run_steps(2);
+        assert_eq!(q(&window), [255; 3]);
+
+        let from = window.harness.get_by_label("Pick").rect().center();
+        window.harness.drag_at(from);
+        window.harness.step();
+        window.harness.hover_at(egui::pos2(-500.0, 40.0));
+        window.harness.run_steps(2);
+        window.harness.drop_at(egui::pos2(-500.0, 40.0));
+        window.harness.run_steps(2);
+        window.click("Q, changed");
+        window.harness.run_steps(2);
+        assert_eq!(q(&window), [1, 2, 3]);
+
+        window.click("Recent color #FFFFFF");
+        window.click("Q, changed");
+        window.harness.run_steps(2);
+        assert_eq!(q(&window), [255; 3]);
+        window.harness.get_by_label("Recent color #010203");
+        assert!(window.write_opcodes().is_empty());
+    }
+
     #[test]
     fn the_switch_picker_changes_only_the_switch_of_selected_keys() {
         let mut window = Window::lighting(|_| {});
@@ -1223,8 +1366,8 @@ mod tests {
         };
         window.harness.state_mut().lighting.open_gif(&saved, gif);
         let on_screen = |window: &Window| {
-            let draft = &window.harness.state().lighting.draft;
-            draft.color(&saved.colors, 0)[0]
+            let lighting = &window.harness.state().lighting;
+            lighting.colors_on_screen(&saved)[0][0]
         };
         let mut seen = vec![];
         for _ in 0..40 {
@@ -1236,7 +1379,8 @@ mod tests {
             seen.windows(4).any(|part| part == [10, 20, 30, 10]),
             "{seen:?}"
         );
-        assert!(window.write_opcodes().is_empty());
+        let draft = &window.harness.state().lighting.draft;
+        assert!(draft.summary().is_none(), "a moving GIF changes nothing");
 
         window.click("Pause preview");
         let paused = on_screen(&window);
@@ -1260,7 +1404,7 @@ mod tests {
     }
 
     #[test]
-    fn a_moving_gif_keeps_moving_on_the_keyboard_after_apply() {
+    fn a_gif_goes_on_after_a_save_and_stop_brings_the_own_colors_back() {
         let mut window = window_on(Link::Usb, true, || false, |_| {});
         window.wait_for("Connected by USB-C");
         window.click("Lighting");
@@ -1268,12 +1412,13 @@ mod tests {
         let lighting = &mut window.harness.state_mut().lighting;
         lighting.open_gif(&saved, moving_gif());
         window.harness.step();
-        window.click("Apply to keyboard");
-        window.wait_for("The GIF moves while this app is open.");
+        // A paused frame is a change, until it plays again.
+        window.click("Pause preview");
+        window.wait_for("Not applied yet.");
+        let stored = window.table(Table::PerKeyRgb);
+        window.click("Play on keyboard");
         window.wait_for("Playing on the keyboard.");
         window.wait_for("No changes to apply.");
-        let stored = window.color(0);
-        assert!([10, 20, 30].contains(&stored[0]));
         let mut seen = std::collections::BTreeSet::new();
         for _ in 0..200 {
             window.harness.step();
@@ -1308,7 +1453,7 @@ mod tests {
         draft.set_lighting(&saved.lighting, &faster);
         window.harness.step();
         window.click("Apply to keyboard");
-        window.wait_for("The GIF moves while this app is open.");
+        window.wait_for("Applied.");
         moves_again(&mut window);
         assert_eq!(window.table(Table::Lighting)[10], faster.speed);
         window.click("Back up keyboard");
@@ -1339,7 +1484,8 @@ mod tests {
         draft.set_lighting(&saved.lighting, &custom);
         window.harness.step();
         window.click("Apply to keyboard");
-        window.wait_for("Press Play on keyboard");
+        window.wait_for("No changes to apply.");
+        window.wait_for("Play on keyboard");
         window.click("Play on keyboard");
         moves_again(&mut window);
 
@@ -1347,23 +1493,11 @@ mod tests {
         window.wait_for("Play on keyboard");
         window.wait_for("Play preview");
         assert_eq!(window.keyboard.0.lock().unwrap().live, None);
-        assert_eq!(window.color(0), stored);
-        // One write to the stored colors, however long the GIF ran.
-        let opcodes = window.write_opcodes();
-        assert_eq!(opcodes.iter().filter(|op| **op == 0x24).count(), 1);
-    }
-
-    #[test]
-    fn over_the_dongle_a_gif_is_applied_still_and_says_why() {
-        let mut window = Window::lighting(|_| {});
-        let saved = window.saved();
-        let lighting = &mut window.harness.state_mut().lighting;
-        lighting.open_gif(&saved, moving_gif());
-        window.harness.step();
-        window.click("Apply to keyboard");
-        window.wait_for("A moving GIF needs the USB-C cable.");
-        window.wait_for("Play preview");
-        assert_eq!(window.write_opcodes(), [0x24]);
+        assert_eq!(window.table(Table::PerKeyRgb), stored);
+        assert!(!window.write_opcodes().contains(&0x24));
+        let lighting = &window.harness.state().lighting;
+        assert_eq!(lighting.colors_on_screen(&saved), saved.colors);
+        assert!(lighting.draft.summary().is_none());
     }
 
     #[test]
@@ -1378,6 +1512,8 @@ mod tests {
             delays: vec![Duration::from_millis(70); 4],
         };
         window.harness.state_mut().lighting.open_gif(&saved, gif);
+        window.harness.step();
+        window.click("Pause preview");
         window.wait_for("You changed 80 keys. Not applied yet.");
         assert!(
             window
@@ -1549,6 +1685,138 @@ mod tests {
         window.wait_for("The keyboard already matches it.");
     }
 
+    /// Record number of Q.
+    fn q() -> usize {
+        protocol::keys().find(|key| key.label == "Q").unwrap().index
+    }
+
+    /// A window with profiles "Typing", the settings it starts with, and "Game", where Q
+    /// types X and G is red. Auto profiles go from one to the other.
+    fn window_with_rules(link: Link) -> Window {
+        let mut window = window_on(link, true, || false, |_| {});
+        window.wait_for("Connected by");
+        window.click("Profiles");
+        window.harness.get_by_label("Name").focus();
+        window.harness.step();
+        window.harness.get_by_label("Name").type_text("Typing");
+        window.harness.step();
+        window.click("Save profile");
+        window.wait_for("Profile \"Typing\" saved.");
+        let folder = window.backups.path().join("profiles");
+        let mut text = std::fs::read_to_string(folder.join("Typing.json")).unwrap();
+        for (field, index, record) in [
+            ("keymap", q(), "02001b00".to_owned()),
+            ("per_key", 53, format!("{:02x}ff0000", 53)),
+        ] {
+            let start = text.find(&format!("\"{field}\"")).unwrap() + field.len() + 2;
+            let start = start + text[start..].find('"').unwrap() + 1 + 8 * index;
+            text.replace_range(start..start + 8, &record);
+        }
+        std::fs::write(folder.join("Game.json"), text).unwrap();
+        window.harness.state_mut().profiles.refresh();
+        let rules = Rules {
+            on: true,
+            others: Some("Typing".into()),
+            apps: vec![Rule {
+                app: "game.exe".into(),
+                profile: Some("Game".into()),
+            }],
+        };
+        let auto = &mut window.harness.state_mut().profiles.auto;
+        auto.change(rules).unwrap();
+        window
+    }
+
+    #[test]
+    fn opening_a_chosen_app_switches_triggers_and_keys_but_never_colors() {
+        let mut window = window_with_rules(Link::Dongle);
+        let action = |window: &Window| window.table(Table::Keymap)[4 * q() + 2];
+        let (typing, colors) = (action(&window), window.table(Table::PerKeyRgb));
+        window.apps.send("game.exe".into()).unwrap();
+        window.wait_for("Switched to the triggers and keys of \"Game\".");
+        assert_eq!(action(&window), 0x1B);
+        window.apps.send("mail.exe".into()).unwrap();
+        window.wait_for("Switched to the triggers and keys of \"Typing\".");
+        assert_eq!(action(&window), typing);
+        // Another app with the same profile writes nothing.
+        let writes = window.frames_sent(0x22);
+        window.apps.send("chat.exe".into()).unwrap();
+        window.harness.run_steps(5);
+        thread::sleep(Duration::from_millis(100));
+        window.harness.run_steps(5);
+        assert_eq!(window.frames_sent(0x22), writes);
+        assert_eq!(window.write_opcodes(), [0x22], "no other table");
+        assert_eq!(window.table(Table::PerKeyRgb), colors);
+    }
+
+    #[test]
+    fn a_failed_switch_turns_auto_profiles_off() {
+        let mut window = window_with_rules(Link::Dongle);
+        std::fs::remove_file(window.backups.path().join("profiles/Game.json")).unwrap();
+        window.apps.send("game.exe".into()).unwrap();
+        window.wait_for("Auto profiles are now off. Cannot use \"Game\"");
+        assert!(!window.harness.state().profiles.auto.rules.on);
+        assert!(window.write_opcodes().is_empty());
+    }
+
+    #[test]
+    fn music_goes_on_after_an_automatic_switch() {
+        let mut window = window_with_rules(Link::Usb);
+        window.harness.state_mut().ask(Request::Screen);
+        window.click("Lighting");
+        window.wait_for("Playing on the keyboard.");
+        window.apps.send("game.exe".into()).unwrap();
+        window.wait_for("Switched to the triggers and keys");
+        window.wait_for("Playing on the keyboard.");
+        assert_eq!(window.table(Table::Keymap)[4 * q() + 2], 0x1B);
+        let before = window.frames_sent(0x32);
+        let goes_on = (0..400).any(|_| {
+            thread::sleep(Duration::from_millis(5));
+            window.frames_sent(0x32) > before
+        });
+        assert!(goes_on);
+    }
+
+    #[test]
+    fn auto_profiles_are_set_up_on_the_profiles_screen() {
+        let mut window = window_with_rules(Link::Dongle);
+        let auto = &mut window.harness.state_mut().profiles.auto;
+        auto.change(Rules::default()).unwrap();
+        window.apps.send("shooter.exe".into()).unwrap();
+        window.click("Auto profiles");
+        window.click("Add an app");
+        window.click("shooter.exe");
+        window.click("Profile for shooter.exe");
+        window
+            .harness
+            .get_all_by_label("Game")
+            .last()
+            .unwrap()
+            .click();
+        window.harness.run_steps(3);
+        window.click("Switch profiles automatically");
+        window.harness.run_steps(2);
+        let wanted = Rules {
+            on: true,
+            others: None,
+            apps: vec![Rule {
+                app: "shooter.exe".into(),
+                profile: Some("Game".into()),
+            }],
+        };
+        assert_eq!(window.harness.state().profiles.auto.rules, wanted);
+        let saved = AutoProfiles::load(window.backups.path().join("profiles"));
+        assert_eq!(saved.rules, wanted);
+        for size in SIZES {
+            window.harness.set_size(size);
+            window.harness.run_steps(4);
+            assert_tidy(&window, size);
+        }
+        window.click("Remove");
+        window.harness.run_steps(2);
+        assert!(window.harness.state().profiles.auto.rules.apps.is_empty());
+    }
+
     fn test_gif() -> Gif {
         Gif {
             name: "test.gif".into(),
@@ -1592,6 +1860,7 @@ mod tests {
         window.wait_for("Connected by USB-C");
         window.click("Lighting");
         let stored = window.table(Table::PerKeyRgb);
+        window.click("Dark Ripple");
         window.click("One color");
         window.click("Start Dark Ripple");
         window.wait_for("Playing on the keyboard.");
@@ -1622,6 +1891,66 @@ mod tests {
     }
 
     #[test]
+    fn music_and_screen_sync_run_over_usb_go_on_after_a_save_and_store_nothing() {
+        let mut window = window_on(Link::Usb, true, || false, |_| {});
+        window.wait_for("Connected by USB-C");
+        window.click("Lighting");
+        let stored = window.table(Table::PerKeyRgb);
+        let shows = |window: &Window, index: usize, wanted: fn([u8; 3]) -> bool| {
+            (0..400).any(|_| {
+                thread::sleep(Duration::from_millis(5));
+                let mock = window.keyboard.0.lock().unwrap();
+                let color = mock.live.as_ref().and_then(|live| led_color(live, index));
+                color.is_some_and(wanted)
+            })
+        };
+        for (source, start) in &LIVE[1..] {
+            window.click(source);
+            window.click(start);
+            window.wait_for("Playing on the keyboard.");
+            let (index, wanted): (usize, fn([u8; 3]) -> bool) = match *source {
+                // The bass tone lights the left side in red.
+                "Music" => (0, |color| color[0] > 200),
+                _ => (53, |color| color == [9, 8, 7]),
+            };
+            assert!(shows(&window, index, wanted), "{source}");
+            window.click("Back up keyboard");
+            window.wait_for("Full backup saved");
+            window.wait_for("Playing on the keyboard.");
+            assert!(shows(&window, index, wanted), "{source} goes on");
+            window.click("Stop");
+            window.wait_for(start);
+            assert_eq!(window.keyboard.0.lock().unwrap().live, None);
+        }
+        assert_eq!(window.table(Table::PerKeyRgb), stored);
+        let opcodes = window.write_opcodes();
+        assert!(opcodes.iter().all(|op| [0x32, 0x36].contains(op)));
+    }
+
+    #[test]
+    fn a_saved_gif_opens_from_the_library_and_can_be_removed() {
+        let mut window = Window::lighting(|_| {});
+        let folder = window.backups.path().join("gifs");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = window.backups.path().join("dot.gif");
+        let image = image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 255, 0, 255]));
+        image.save(&file).unwrap();
+        crate::gif_library::add(&folder, &file).unwrap();
+        window.harness.state_mut().lighting = LightingScreen::new(folder.clone());
+        window.harness.step();
+
+        window.click("Saved GIFs");
+        window.click("dot.gif");
+        window.wait_for("You changed 80 keys.");
+        assert!(window.harness.query_by_label("Pause preview").is_none());
+        window.click("Remove");
+        window.wait_for("No changes to apply.");
+        assert!(crate::gif_library::list(&folder).is_empty());
+        assert!(folder.join("removed/dot.gif").exists());
+        assert!(window.write_opcodes().is_empty());
+    }
+
+    #[test]
     fn a_gif_cannot_play_over_the_dongle() {
         let mut window = Window::lighting(|_| {});
         let saved = window.saved();
@@ -1632,8 +1961,11 @@ mod tests {
             .open_gif(&saved, test_gif());
         window.harness.step();
         window.click("Play on keyboard");
-        window.click("Start Dark Ripple");
-        assert!(!window.harness.state().busy, "both buttons are off");
+        for (source, start) in LIVE {
+            window.click(source);
+            window.click(start);
+            assert!(!window.harness.state().busy, "{start} is off");
+        }
         window.harness.state_mut().ask(Request::Play(test_gif()));
         window.wait_for("Playing stopped: playing a GIF on the keyboard needs the USB-C cable");
         assert!(window.write_opcodes().is_empty());

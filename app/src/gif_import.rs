@@ -64,7 +64,7 @@ fn delay(frame: &image::Frame) -> Duration {
     }
 }
 
-fn key_colors(image: &RgbaImage) -> KeyColors {
+pub fn key_colors(image: &RgbaImage) -> KeyColors {
     keys().map(|key| average_under(image, &key)).collect()
 }
 

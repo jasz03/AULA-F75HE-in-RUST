@@ -3,31 +3,54 @@
 use crate::{
     draft::{Draft, EffectColor},
     gif_import::{self, Gif},
+    gif_library,
     keyboard_view::{self, Look, Touch},
-    theme,
+    screen_sync, theme,
     worker::{Request, Snapshot},
 };
-use eframe::egui::{self, Button, ComboBox, Slider, Ui};
+use eframe::egui::{self, Button, Color32, ComboBox, Role, Sense, Slider, Ui, WidgetInfo, vec2};
 use protocol::{Lighting, Link, RECORDS, Rgb, keys};
 use std::{
+    path::PathBuf,
     sync::mpsc::{self, Receiver, TryRecvError},
     thread,
     time::Duration,
 };
 
+/// How many recent colors fit in one row.
+const RECENT: usize = 5;
+
+/// What the Live panel offers.
+#[derive(Clone, Copy, PartialEq)]
+enum Source {
+    Gif,
+    Ripple,
+    Music,
+    Screen,
+}
+
 pub struct LightingScreen {
     pub draft: Draft,
-    /// A GIF or the ripple is running on the keyboard.
+    /// A live effect is running on the keyboard.
     pub playing: bool,
     brush: Rgb,
+    /// Colors used since the app started, newest first.
+    recent: Vec<Rgb>,
+    /// Reads the color under the mouse. Tests replace it.
+    pub color_at_mouse: fn() -> Option<Rgb>,
     /// Effect color this app last sent. The keyboard cannot tell us.
     sent_color: Option<EffectColor>,
     gif: Option<(Gif, usize)>,
     /// When the preview on screen moves to the next frame, in egui time. `None` is paused.
     next_frame: Option<f64>,
-    /// A frame of the open GIF was applied. The preview then leaves the draft alone.
-    stored: bool,
-    ripple: EffectColor,
+    /// The draft holds a frame of the open GIF. A moving preview never touches the draft,
+    /// so that Apply cannot store a GIF over the user's own colors by accident.
+    framed: bool,
+    source: Source,
+    /// Color of Dark Ripple and the music bars.
+    live_color: EffectColor,
+    gif_folder: PathBuf,
+    saved_gifs: Vec<PathBuf>,
     /// A file dialog or GIF that is still loading.
     loading: Option<Receiver<Option<Result<Gif, String>>>>,
 }
@@ -89,16 +112,21 @@ fn live_problem(saved: &Snapshot) -> Option<&'static str> {
 }
 
 impl LightingScreen {
-    pub fn new() -> Self {
+    pub fn new(gif_folder: PathBuf) -> Self {
         Self {
             draft: Draft::default(),
             playing: false,
             brush: [255, 255, 255],
+            recent: Vec::new(),
+            color_at_mouse: screen_sync::color_at_mouse,
             sent_color: None,
             gif: None,
             next_frame: None,
-            stored: false,
-            ripple: EffectColor::Multicolor,
+            framed: false,
+            source: Source::Gif,
+            live_color: EffectColor::Multicolor,
+            saved_gifs: gif_library::list(&gif_folder),
+            gif_folder,
             loading: None,
         }
     }
@@ -120,31 +148,22 @@ impl LightingScreen {
         draft
     }
 
-    /// Call after the keyboard confirmed the draft from [`Self::to_apply`]. A moving GIF
-    /// stays open.
+    /// Call after the keyboard confirmed the draft from [`Self::to_apply`].
     pub fn applied(&mut self) {
+        if let Some(EffectColor::One(color)) = self.draft.effect_color {
+            self.used(color);
+        }
         self.sent_color = self.to_apply().effect_color.or(self.sent_color);
         self.draft = Draft::default();
-        self.gif.take_if(|(gif, _)| gif.frames.len() < 2);
-        self.stored = self.gif.is_some();
+        self.framed = false;
     }
 
-    /// The GIF that stays open after Apply, and whether its preview is moving.
-    pub fn open_animation(&self) -> Option<(&Gif, bool)> {
-        let (gif, _) = self.gif.as_ref()?;
-        Some((gif, self.next_frame.is_some()))
-    }
-
-    pub fn pause_preview(&mut self) {
-        self.next_frame = None;
-    }
-
-    /// Call when the keyboard shows its stored colors again. `resumes` if only for a
-    /// moment.
+    /// Call when the keyboard shows its stored colors again. The screen then shows them
+    /// too, unless the animation `resumes` in a moment.
     pub fn stopped(&mut self, resumes: bool) {
         self.playing = false;
-        if self.stored && !resumes {
-            self.pause_preview();
+        if !resumes {
+            self.next_frame = None;
         }
     }
 
@@ -179,6 +198,49 @@ impl LightingScreen {
         }
     }
 
+    pub fn used(&mut self, color: Rgb) {
+        // A known color keeps its place, so that the buttons do not jump around.
+        if !self.recent.contains(&color) {
+            self.recent.insert(0, color);
+            self.recent.truncate(RECENT);
+        }
+    }
+
+    /// The screen picker and the recent colors. Both change `color`.
+    fn color_sources(&self, ui: &mut Ui, color: &mut Rgb) {
+        ui.horizontal(|ui| {
+            let pick = ui
+                .add(Button::new("Pick").sense(Sense::drag()))
+                .on_hover_text(
+                    "Hold the mouse button here, drag to any color on the screen, let go.",
+                );
+            // Windows keeps reporting the mouse outside the window while the button is down.
+            if pick.dragged() {
+                ui.ctx().request_repaint();
+                let on_button = ui
+                    .input(|input| input.pointer.latest_pos())
+                    .is_some_and(|at| pick.rect.contains(at));
+                if !on_button && let Some(found) = (self.color_at_mouse)() {
+                    *color = found;
+                }
+            }
+            for recent in &self.recent {
+                let [red, green, blue] = *recent;
+                let swatch = Button::new("")
+                    .fill(Color32::from_rgb(red, green, blue))
+                    .min_size(vec2(28.0, theme::CONTROL_HEIGHT));
+                let swatch = ui.add(swatch);
+                swatch.widget_info(|| {
+                    let name = format!("Recent color #{red:02X}{green:02X}{blue:02X}");
+                    WidgetInfo::labeled(Role::Button, true, name)
+                });
+                if swatch.clicked() {
+                    *color = *recent;
+                }
+            }
+        });
+    }
+
     fn color_controls(&mut self, ui: &mut Ui, saved: &Snapshot, mode: u8) {
         theme::heading(ui, "Color");
         if mode == 0 {
@@ -188,89 +250,212 @@ impl LightingScreen {
                 let label = theme::field_label(ui, "Paint color");
                 ui.color_edit_button_srgb(&mut self.brush)
                     .labelled_by(label);
-                if ui.button("Fill all keys").clicked() {
+                let hidden = self.playing && self.next_frame.is_some();
+                let fill = ui.add_enabled(!hidden, Button::new("Fill all keys"));
+                if fill.clicked() {
                     self.next_frame = None;
                     self.paint_all(saved, [self.brush; 80]);
+                    self.used(self.brush);
                 }
             });
+            let mut brush = self.brush;
+            self.color_sources(ui, &mut brush);
+            self.brush = brush;
             theme::note(
                 ui,
-                "Click or drag to paint. Right-click a key to copy its color.",
+                "Click or drag to paint. Right-click a key to copy its color. Hold Pick and \
+                 drag to copy one from the screen.",
             );
         } else {
             self.choose_effect_color(ui);
         }
     }
 
-    /// GIFs and Dark Ripple, which the app draws on the keyboard while it is open.
-    fn live_controls(&mut self, ui: &mut Ui, saved: &Snapshot, custom: bool) -> Option<Request> {
-        theme::heading(ui, "Live");
-        let mut request = None;
-        if self.playing {
-            ui.horizontal(|ui| {
-                if ui.button("Stop").clicked() {
-                    request = Some(Request::Stop);
-                }
-                ui.label("Playing on the keyboard.");
-            });
-        }
-        if !custom {
-            if !self.playing {
-                theme::note(ui, "GIFs and Dark Ripple need the Custom per-key effect.");
+    /// Effects that the app draws on the keyboard while it is open.
+    fn live_controls(
+        &mut self,
+        ui: &mut Ui,
+        saved: &Snapshot,
+        custom: bool,
+    ) -> Option<Result<Request, String>> {
+        ui.horizontal(|ui| {
+            theme::heading(ui, "Live");
+            for (source, name) in [
+                (Source::Gif, "GIF"),
+                (Source::Ripple, "Dark Ripple"),
+                (Source::Music, "Music"),
+                (Source::Screen, "Screen"),
+            ] {
+                ui.selectable_value(&mut self.source, source, name);
             }
-            return request;
+        });
+        if !custom && !self.playing {
+            theme::note(ui, "Live effects need the Custom per-key effect.");
+            return None;
         }
         let problem = live_problem(saved);
-        let ready = problem.is_none() && !self.playing;
+        let ready = problem.is_none();
+        let (request, about) = match self.source {
+            Source::Gif => (
+                self.gif_controls(ui, saved, ready),
+                "Stop brings your colors back. Pause to store one frame.",
+            ),
+            Source::Ripple => (
+                self.start_controls(ui, ready, "Start Dark Ripple", Request::Ripple),
+                "Nothing is stored on the keyboard. Dark Ripple runs while this app is open, \
+                 and looks at pressed keys to place the rings.",
+            ),
+            Source::Music => (
+                self.start_controls(ui, ready, "Start music sync", Request::Music),
+                "Nothing is stored on the keyboard. Follows what this PC is playing, \
+                 without recording it. Bass is on the left.",
+            ),
+            Source::Screen => (
+                self.start_button(ui, ready, "Start screen sync", Request::Screen)
+                    .map(Ok),
+                "Nothing is stored on the keyboard. Follows the colors of the main screen, \
+                 without saving them. Some full-screen games may stay dark.",
+            ),
+        };
+        let about = if self.playing {
+            "Playing on the keyboard."
+        } else {
+            problem.unwrap_or(about)
+        };
+        theme::note(ui, about);
+        request
+    }
+
+    /// Starts `request`, or stops whatever is running.
+    fn start_button(
+        &self,
+        ui: &mut Ui,
+        ready: bool,
+        name: &str,
+        request: Request,
+    ) -> Option<Request> {
+        if self.playing {
+            return ui.button("Stop").clicked().then_some(Request::Stop);
+        }
+        let button = ui.add_enabled(ready, Button::new(name));
+        button.clicked().then_some(request)
+    }
+
+    fn start_controls(
+        &mut self,
+        ui: &mut Ui,
+        ready: bool,
+        name: &str,
+        request: fn(EffectColor) -> Request,
+    ) -> Option<Result<Request, String>> {
         ui.horizontal(|ui| {
-            let idle = self.loading.is_none();
+            let started = self.start_button(ui, ready, name, request(self.live_color));
+            ui.add_enabled_ui(!self.playing, |ui| {
+                color_choice(ui, &mut self.live_color, [255, 0, 0]);
+            });
+            started.map(Ok)
+        })
+        .inner
+    }
+
+    fn gif_controls(
+        &mut self,
+        ui: &mut Ui,
+        saved: &Snapshot,
+        ready: bool,
+    ) -> Option<Result<Request, String>> {
+        let mut result = None;
+        let mut chosen = None;
+        let idle = self.loading.is_none();
+        ui.horizontal(|ui| {
+            let open = self.gif.as_ref().map(|(gif, _)| gif.name.as_str());
+            ui.add_enabled_ui(idle, |ui| {
+                ComboBox::from_id_salt("saved GIFs")
+                    .selected_text(open.unwrap_or("Saved GIFs"))
+                    .width(ui.available_width() - 104.0)
+                    .truncate()
+                    .show_ui(ui, |ui| {
+                        if self.saved_gifs.is_empty() {
+                            theme::note(ui, "None yet.");
+                        }
+                        for path in &self.saved_gifs {
+                            let name = path.file_name().unwrap_or_default().to_string_lossy();
+                            let selected = open == Some(&*name);
+                            if ui.selectable_label(selected, name).clicked() {
+                                chosen = Some(path.clone());
+                            }
+                        }
+                    })
+                    .response
+                    .widget_info(|| WidgetInfo::labeled(Role::ComboBox, idle, "Saved GIFs"));
+            });
             if ui.add_enabled(idle, Button::new("Import GIF")).clicked() {
                 self.choose_gif(ui.ctx());
             }
-            if let Some((gif, _)) = &self.gif
-                && !self.playing
-                && ui
-                    .add_enabled(ready, Button::new("Play on keyboard"))
-                    .clicked()
-            {
-                request = Some(Request::Play(gif.clone()));
+        });
+        if let Some(path) = chosen {
+            self.load_gif(ui.ctx(), move || Some(path));
+        }
+        if self.gif.is_none() && !self.playing {
+            return None;
+        }
+        ui.horizontal(|ui| {
+            let Some((gif, _)) = &self.gif else {
+                result = self.start_button(ui, ready, "", Request::Stop).map(Ok);
+                return;
+            };
+            let (gif, moves) = (gif.clone(), gif.frames.len() > 1);
+            let open = self.gif_folder.join(&gif.name);
+            let request = self.start_button(ui, ready, "Play on keyboard", Request::Play(gif));
+            if matches!(request, Some(Request::Play(_))) {
+                self.play_preview(saved);
             }
-            if self
-                .gif
-                .as_ref()
-                .is_some_and(|(gif, _)| gif.frames.len() > 1)
-            {
+            result = request.map(Ok);
+            if moves {
                 let running = self.next_frame.is_some();
                 let name = if running {
                     "Pause preview"
                 } else {
                     "Play preview"
                 };
-                if ui.button(name).clicked() {
-                    self.next_frame = (!running).then_some(0.0);
-                    self.stored &= running;
+                let button = ui.add_enabled(!self.playing, Button::new(name));
+                if button.clicked() && running {
+                    self.show_frame(saved);
+                } else if button.clicked() {
+                    self.play_preview(saved);
+                }
+            }
+            let listed = self.saved_gifs.contains(&open) && !self.playing;
+            let remove = ui.add_enabled(listed, Button::new("Remove"));
+            if remove.clicked() {
+                match gif_library::remove(&self.gif_folder, &open) {
+                    Ok(()) => self.close_gif(saved),
+                    Err(error) => result = Some(Err(format!("GIF not removed: {error}"))),
                 }
             }
         });
-        self.frame_slider(ui, saved);
-        if self.playing {
-            return request;
+        ui.add_enabled_ui(!self.playing, |ui| self.frame_slider(ui, saved));
+        result
+    }
+
+    fn close_gif(&mut self, saved: &Snapshot) {
+        self.clear_frame(saved);
+        self.gif = None;
+        self.next_frame = None;
+        self.saved_gifs = gif_library::list(&self.gif_folder);
+    }
+
+    /// Takes the GIF frame out of the draft, which leaves the colors on the keyboard.
+    fn clear_frame(&mut self, saved: &Snapshot) {
+        if self.framed {
+            self.paint_all(saved, keys().map(|key| saved.colors[key.index]));
+            self.framed = false;
         }
-        ui.horizontal(|ui| {
-            let start = Button::new("Start Dark Ripple");
-            if ui.add_enabled(ready, start).clicked() {
-                request = Some(Request::Ripple(self.ripple));
-            }
-            color_choice(ui, &mut self.ripple, [255, 0, 0]);
-        });
-        theme::note(
-            ui,
-            problem.unwrap_or(
-                "Nothing is stored on the keyboard. Dark Ripple runs while this app is open, \
-                 and looks at pressed keys to place the rings.",
-            ),
-        );
-        request
+    }
+
+    fn play_preview(&mut self, saved: &Snapshot) {
+        self.clear_frame(saved);
+        self.next_frame = Some(0.0);
     }
 
     fn frame_slider(&mut self, ui: &mut Ui, saved: &Snapshot) {
@@ -289,8 +474,6 @@ impl LightingScreen {
         });
         if moved {
             *frame = number - 1;
-            self.next_frame = None;
-            self.stored = false;
             self.show_frame(saved);
         }
     }
@@ -305,6 +488,9 @@ impl LightingScreen {
         };
         ui.label("Effect color");
         ui.horizontal(|ui| color_choice(ui, &mut color, one));
+        if let EffectColor::One(rgb) = &mut color {
+            self.color_sources(ui, rgb);
+        }
         if color != before {
             self.draft.effect_color = (self.sent_color != Some(color)).then_some(color);
         }
@@ -316,10 +502,10 @@ impl LightingScreen {
 
     pub fn revert(&mut self) {
         self.draft = Draft::default();
-        // An applied GIF is no longer part of the draft.
-        if !self.stored {
+        // A moving GIF is not part of the draft.
+        if self.framed {
             self.gif = None;
-            self.next_frame = None;
+            self.framed = false;
         }
     }
 
@@ -329,23 +515,41 @@ impl LightingScreen {
         }
     }
 
+    /// Stops the preview and puts its frame into the draft, ready to apply or paint over.
     fn show_frame(&mut self, saved: &Snapshot) {
         if let Some((gif, frame)) = &self.gif {
             let colors = gif.frames[*frame].clone();
             self.paint_all(saved, colors);
+            self.next_frame = None;
+            self.framed = true;
         }
     }
 
     pub fn open_gif(&mut self, saved: &Snapshot, gif: Gif) {
-        self.next_frame = (gif.frames.len() > 1).then_some(0.0);
+        let moves = gif.frames.len() > 1;
         self.gif = Some((gif, 0));
-        self.stored = false;
-        self.show_frame(saved);
+        if moves {
+            self.play_preview(saved);
+        } else {
+            self.show_frame(saved);
+        }
     }
 
-    /// Moves the preview on when its time has come. Until a frame is applied, the draft
-    /// holds the one on screen, so Apply stores exactly what the user sees.
-    fn run_preview(&mut self, ui: &Ui, saved: &Snapshot) {
+    /// Colors of all records as the picture of the keyboard shows them.
+    pub fn colors_on_screen(&self, saved: &Snapshot) -> Vec<Rgb> {
+        let mut colors: Vec<Rgb> = (0..RECORDS)
+            .map(|index| self.draft.color(&saved.colors, index))
+            .collect();
+        if let (Some(_), Some((gif, frame))) = (self.next_frame, &self.gif) {
+            for (key, color) in keys().zip(&gif.frames[*frame]) {
+                colors[key.index] = *color;
+            }
+        }
+        colors
+    }
+
+    /// Moves the preview on when its time has come.
+    fn run_preview(&mut self, ui: &Ui) {
         let (Some(due), Some((gif, frame))) = (self.next_frame, &mut self.gif) else {
             return;
         };
@@ -361,9 +565,6 @@ impl LightingScreen {
         self.next_frame = Some(next);
         ui.ctx()
             .request_repaint_after(Duration::from_secs_f64((next - now).max(0.0)));
-        if next != due && !self.stored {
-            self.show_frame(saved);
-        }
     }
 
     /// Takes the result of the file dialog. Returns a message if the file is no good.
@@ -374,6 +575,7 @@ impl LightingScreen {
             Ok(result) => result,
         };
         self.loading = None;
+        self.saved_gifs = gif_library::list(&self.gif_folder);
         match result? {
             Ok(gif) => {
                 self.open_gif(saved, gif);
@@ -384,20 +586,39 @@ impl LightingScreen {
     }
 
     fn choose_gif(&mut self, ctx: &egui::Context) {
+        self.load_gif(ctx, || {
+            rfd::FileDialog::new()
+                .add_filter("GIF", &["gif"])
+                .pick_file()
+        });
+    }
+
+    /// Opens the GIF that `choose` returns, and keeps a copy in the library.
+    fn load_gif(
+        &mut self,
+        ctx: &egui::Context,
+        choose: impl FnOnce() -> Option<PathBuf> + Send + 'static,
+    ) {
         let (sender, receiver) = mpsc::channel();
         self.loading = Some(receiver);
-        let ctx = ctx.clone();
+        let (ctx, folder) = (ctx.clone(), self.gif_folder.clone());
         thread::spawn(move || {
-            let file = rfd::FileDialog::new()
-                .add_filter("GIF", &["gif"])
-                .pick_file();
-            let _ = sender.send(file.map(|path| gif_import::load(&path)));
+            let open = |path: PathBuf| {
+                // Loaded first, so that the library never holds a broken file.
+                let mut gif = gif_import::load(&path)?;
+                let kept = gif_library::add(&folder, &path)
+                    .map_err(|error| format!("Cannot save {}: {error}", gif.name))?;
+                let name = kept.file_name().unwrap_or_default();
+                gif.name = name.to_string_lossy().into_owned();
+                Ok(gif)
+            };
+            let _ = sender.send(choose().map(open));
             ctx.request_repaint();
         });
     }
 
-    /// Draws the screen. Returns a request for the keyboard, or a message if a chosen GIF
-    /// could not be opened.
+    /// Draws the screen. Returns a request for the keyboard, or a message if something went
+    /// wrong with a GIF file.
     pub fn show(
         &mut self,
         ui: &mut Ui,
@@ -405,32 +626,29 @@ impl LightingScreen {
         keyboard_height: f32,
     ) -> Option<Result<Request, String>> {
         let problem = self.finish_loading(saved);
-        self.run_preview(ui, saved);
+        self.run_preview(ui);
         let mut lighting = self.draft.lighting(&saved.lighting);
         let custom = lighting.mode == Lighting::CUSTOM;
 
         ui.allocate_ui(egui::vec2(ui.available_width(), keyboard_height), |ui| {
-            let mut colors: Vec<Rgb> = (0..RECORDS)
-                .map(|index| self.draft.color(&saved.colors, index))
-                .collect();
-            if let (Some(_), Some((gif, frame))) = (self.next_frame, &self.gif) {
-                for (key, color) in keys().zip(&gif.frames[*frame]) {
-                    colors[key.index] = *color;
-                }
-            }
+            let colors = self.colors_on_screen(saved);
             let look = Look {
                 colors: (custom && lighting.brightness > 0).then_some(&colors),
                 // Marks on every key would hide the moving picture.
                 changed: Some(&|index| {
                     self.next_frame.is_none() && self.draft.keys().contains_key(&index)
                 }),
-                touchable: custom,
+                // A GIF on the keyboard would cover what is painted.
+                touchable: custom && !(self.playing && self.next_frame.is_some()),
                 ..Look::default()
             };
             match keyboard_view::show(ui, &look) {
                 Some(Touch::Click(index) | Touch::Drag(index)) => {
-                    self.next_frame = None;
+                    if self.next_frame.is_some() {
+                        self.show_frame(saved);
+                    }
                     self.draft.set_color(&saved.colors, index, self.brush);
+                    self.used(self.brush);
                 }
                 Some(Touch::RightClick(index)) => self.brush = colors[index],
                 None => {}
@@ -450,6 +668,6 @@ impl LightingScreen {
             },
         );
         self.draft.set_lighting(&saved.lighting, &lighting);
-        problem.map(Err).or(request.map(Ok))
+        problem.map(Err).or(request)
     }
 }

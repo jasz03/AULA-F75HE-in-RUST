@@ -17,6 +17,8 @@ const FIRST_RAPID: u16 = 30;
 pub struct TriggersScreen {
     pub draft: TriggerDraft,
     selected: BTreeSet<usize>,
+    /// The press and release distances move together.
+    same: bool,
 }
 
 /// A slider in millimetres over a value in 0.01 mm, as wide as the space allows.
@@ -153,12 +155,21 @@ impl TriggersScreen {
     }
 
     fn key_controls(&mut self, ui: &mut Ui, saved: &Snapshot) {
-        theme::heading(ui, "Key travel");
         let values: Vec<Actuation> = self
             .selected
             .iter()
             .map(|&i| self.draft.key(&saved.actuation, i))
             .collect();
+        ui.scope(|ui| {
+            // No taller than the headings of the other panels.
+            ui.spacing_mut().interact_size.y = 0.0;
+            ui.horizontal(|ui| {
+                theme::heading(ui, "Key travel");
+                if values.windows(2).any(|pair| pair[0] != pair[1]) {
+                    theme::note(ui, "Selected keys differ.");
+                }
+            });
+        });
         // With nothing selected the controls still show, switched off.
         let first = values.first().copied().unwrap_or(saved.actuation[0]);
         let (min, max) = (*Actuation::RANGE.start(), *Actuation::RANGE.end());
@@ -180,8 +191,11 @@ impl TriggersScreen {
         let toggled = ui
             .horizontal(|ui| {
                 let toggled = ui.checkbox(&mut rapid, "Rapid Trigger").changed();
-                if values.iter().any(|value| *value != first) {
-                    theme::note(ui, "Selected keys differ.");
+                if rapid && !toggled {
+                    let same = ui.checkbox(&mut self.same, "Same press and release");
+                    if same.changed() && self.same {
+                        self.edit_selected(saved, |key| key.release = key.press);
+                    }
                 }
                 toggled
             })
@@ -192,7 +206,10 @@ impl TriggersScreen {
         } else if rapid {
             let press = row(ui, "Press", &mut wanted.press);
             let release = row(ui, "Release", &mut wanted.release);
-            if press || release {
+            if self.same && (press || release) {
+                let both = if press { wanted.press } else { wanted.release };
+                self.edit_selected(saved, |key| (key.press, key.release) = (both, both));
+            } else if press || release {
                 self.edit_selected(saved, |key| {
                     // A key without Rapid Trigger needs both distances at once.
                     if press || !key.rapid_trigger() {

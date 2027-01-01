@@ -1,20 +1,30 @@
 //! Saved profiles and full backups, and putting them back on the keyboard.
 
-use crate::{theme, worker::Request};
-use eframe::egui::{Align, Button, Layout, ScrollArea, TextEdit, Ui};
+use crate::{
+    auto_profiles::{AutoProfiles, Rule},
+    theme,
+    worker::Request,
+};
+use eframe::egui::{Align, Button, ComboBox, Layout, Role, ScrollArea, TextEdit, Ui, WidgetInfo};
 use protocol::Table;
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::mpsc::{self, Receiver},
+    thread,
 };
 
 const LONGEST_NAME: usize = 40;
+/// Columns of the auto profiles.
+const APP_WIDTH: f32 = 184.0;
+const PROFILE_WIDTH: f32 = 184.0;
 
 /// Where the app keeps its files.
 #[derive(Clone)]
 pub struct Folders {
     pub backups: PathBuf,
     pub profiles: PathBuf,
+    pub gifs: PathBuf,
 }
 
 pub struct ProfilesScreen {
@@ -25,6 +35,13 @@ pub struct ProfilesScreen {
     selected: Option<PathBuf>,
     /// Tables in the selected file that differ from the keyboard, once known.
     differs: Option<Vec<Table>>,
+    pub auto: AutoProfiles,
+    /// The right panel shows auto profiles, not the details of a file.
+    show_auto: bool,
+    /// Why the auto profiles were not saved.
+    auto_problem: Option<String>,
+    /// A file dialog that is still open.
+    browsing: Option<Receiver<Option<PathBuf>>>,
 }
 
 fn table_name(table: Table) -> &'static str {
@@ -103,6 +120,10 @@ fn name_problem(name: &str) -> Option<&'static str> {
 impl ProfilesScreen {
     pub fn new(folders: Folders) -> Self {
         let mut screen = Self {
+            auto: AutoProfiles::load(folders.profiles.clone()),
+            show_auto: false,
+            auto_problem: None,
+            browsing: None,
             folders,
             name: String::new(),
             profiles: Vec::new(),
@@ -158,11 +179,18 @@ impl ProfilesScreen {
         theme::deck(ui, height, &[1.0, 1.0], |ui, panel| {
             if panel == 0 {
                 request = self.files(ui, ready);
+                return;
+            }
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.show_auto, false, "Details");
+                ui.selectable_value(&mut self.show_auto, true, "Auto profiles");
+            });
+            if self.show_auto {
+                self.auto_controls(ui);
             } else if let Some(path) = self.selected.clone() {
                 let apply = self.details(ui, &path, ready && !blocked, writable);
                 request = request.take().or(apply);
             } else {
-                theme::heading(ui, "Details");
                 theme::note(
                     ui,
                     "Choose a profile or backup to see what it would change.",
@@ -224,9 +252,98 @@ impl ProfilesScreen {
         if let Some(path) = chosen {
             self.selected = Some(path.clone());
             self.differs = None;
+            self.show_auto = false;
             request = Some(Request::Compare(path));
         }
         request
+    }
+
+    fn auto_controls(&mut self, ui: &mut Ui) {
+        let mut rules = self.auto.rules.clone();
+        ui.checkbox(&mut rules.on, "Switch profiles automatically");
+        theme::note(
+            ui,
+            "Changes triggers and keys, never the effect or colors. Waits until an app was in \
+             front for 3 seconds. Works while this app is open, also minimized.",
+        );
+        let names: Vec<String> = self.profiles.iter().map(|path| stem(path)).collect();
+        ui.horizontal(|ui| {
+            theme::label_cell(ui, "All other apps", APP_WIDTH);
+            let none = "Do not switch";
+            profile_choice(
+                ui,
+                "Profile for all other apps",
+                none,
+                &names,
+                &mut rules.others,
+            );
+        });
+        ui.horizontal(|ui| {
+            self.add_app(ui, &mut rules.apps);
+        });
+        ScrollArea::vertical().id_salt("apps").show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            rules.apps.retain_mut(|rule| {
+                ui.horizontal(|ui| {
+                    theme::label_cell(ui, &rule.app, APP_WIDTH);
+                    let name = format!("Profile for {}", rule.app);
+                    profile_choice(ui, &name, "Choose a profile", &names, &mut rule.profile);
+                    !ui.button("Remove").clicked()
+                })
+                .inner
+            });
+        });
+        if rules != self.auto.rules {
+            let saved = self.auto.change(rules);
+            self.auto_problem = saved.err().map(|error| format!("Not saved: {error}"));
+        }
+        if let Some(problem) = &self.auto_problem {
+            ui.colored_label(theme::ALERT, problem);
+        }
+    }
+
+    /// Offers the apps used lately, or any program file.
+    fn add_app(&mut self, ui: &mut Ui, apps: &mut Vec<Rule>) {
+        let mut chosen = None;
+        ComboBox::from_id_salt("add app")
+            .selected_text("Add an app")
+            .width(APP_WIDTH)
+            .show_ui(ui, |ui| {
+                let fresh = |app: &&String| !self.auto.has_rule(app);
+                let mut recent = self.auto.recent.iter().filter(fresh).peekable();
+                if recent.peek().is_none() {
+                    theme::note(
+                        ui,
+                        "Open the game or app for 3 seconds, then look here again.",
+                    );
+                }
+                for app in recent {
+                    if ui.selectable_label(false, app).clicked() {
+                        chosen = Some(app.clone());
+                    }
+                }
+            })
+            .response
+            .widget_info(|| WidgetInfo::labeled(Role::ComboBox, true, "Add an app"));
+        let idle = self.browsing.is_none();
+        if ui.add_enabled(idle, Button::new("Browse")).clicked() {
+            let (sender, receiver) = mpsc::channel();
+            self.browsing = Some(receiver);
+            let ctx = ui.ctx().clone();
+            thread::spawn(move || {
+                let dialog = rfd::FileDialog::new().add_filter("Program", &["exe"]);
+                let _ = sender.send(dialog.pick_file());
+                ctx.request_repaint();
+            });
+        }
+        if let Some(result) = self.browsing.as_ref().and_then(|file| file.try_recv().ok()) {
+            self.browsing = None;
+            let name = result.as_deref().and_then(Path::file_name);
+            chosen = name.map(|name| name.to_string_lossy().into_owned());
+        }
+        if let Some(app) = chosen.filter(|app| !self.auto.has_rule(app)) {
+            apps.push(Rule { app, profile: None });
+        }
     }
 
     fn details(
@@ -268,6 +385,27 @@ impl ProfilesScreen {
         .inner
         .then(|| Request::RestoreFile(path.to_owned()))
     }
+}
+
+fn profile_choice(
+    ui: &mut Ui,
+    name: &str,
+    none: &str,
+    profiles: &[String],
+    chosen: &mut Option<String>,
+) {
+    ComboBox::from_id_salt(name)
+        .selected_text(chosen.clone().unwrap_or_else(|| none.into()))
+        .width(PROFILE_WIDTH)
+        .truncate()
+        .show_ui(ui, |ui| {
+            ui.selectable_value(chosen, None, none);
+            for profile in profiles {
+                ui.selectable_value(chosen, Some(profile.clone()), profile);
+            }
+        })
+        .response
+        .widget_info(|| WidgetInfo::labeled(Role::ComboBox, true, name));
 }
 
 #[cfg(test)]
