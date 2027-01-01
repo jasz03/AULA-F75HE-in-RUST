@@ -1,0 +1,1641 @@
+use crate::{
+    keyboard_view::{self, Look},
+    keys_screen::KeysScreen,
+    lighting_screen::{LightingScreen, effect_name},
+    profiles_screen::{Folders, ProfilesScreen},
+    theme,
+    triggers_screen::TriggersScreen,
+    worker::{Event, Request, Snapshot, State},
+};
+use eframe::egui::{
+    self, Align, Button, CentralPanel, FontId, Frame, Layout, Margin, Panel, Rect, RichText, Ui,
+    UiBuilder, vec2,
+};
+use protocol::{DeviceInfo, Lighting, Link, Table};
+use std::sync::mpsc::{Receiver, Sender};
+
+/// Tables this app may write.
+pub const WRITABLE: [Table; 6] = [
+    Table::GameMode,
+    Table::Keymap,
+    Table::Lighting,
+    Table::PerKeyRgb,
+    Table::FnKeymap,
+    Table::Actuation,
+];
+
+/// Space kept under the keyboard, the same on each screen so that it never moves.
+const FOOTER: f32 = theme::DECK_HEIGHT + 2.0 * theme::GRID;
+const BAR_HEIGHT: f32 = 56.0;
+/// The panel under the keyboard on the Keyboard screen.
+const FACTS_HEIGHT: f32 = 72.0;
+/// Space at the left and right edge of the window.
+const SIDE: i8 = 24;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Screen {
+    Keyboard,
+    Lighting,
+    Triggers,
+    Keys,
+    Profiles,
+}
+
+/// Whether an interrupted animation goes on.
+#[derive(Clone, Copy, PartialEq)]
+enum Resume {
+    No,
+    /// Once the request that interrupted it has a result.
+    AfterResult,
+    /// As soon as the keyboard has been read again.
+    Ready,
+}
+
+/// The result of the last action.
+struct Notice {
+    text: String,
+    problem: bool,
+}
+
+pub struct App {
+    requests: Sender<Request>,
+    events: Receiver<Event>,
+    state: State,
+    screen: Screen,
+    lighting: LightingScreen,
+    triggers: TriggersScreen,
+    keys: KeysScreen,
+    profiles: ProfilesScreen,
+    busy: bool,
+    notice: Option<Notice>,
+    /// The GIF or ripple last started.
+    live: Option<Request>,
+    resume: Resume,
+}
+
+impl App {
+    pub fn new(requests: Sender<Request>, events: Receiver<Event>, folders: Folders) -> Self {
+        Self {
+            requests,
+            events,
+            state: State::Searching,
+            screen: Screen::Keyboard,
+            lighting: LightingScreen::new(),
+            triggers: TriggersScreen::default(),
+            keys: KeysScreen::default(),
+            profiles: ProfilesScreen::new(folders),
+            busy: false,
+            notice: None,
+            live: None,
+            resume: Resume::No,
+        }
+    }
+
+    /// Every request interrupts an animation. Those that do not replace it or the
+    /// lighting let it go on afterwards.
+    fn ask(&mut self, request: Request) {
+        self.notice = None;
+        self.resume = match &request {
+            Request::Play(_) | Request::Ripple(_) => {
+                self.live = Some(request.clone());
+                Resume::No
+            }
+            Request::Stop | Request::Restore | Request::RestoreFile(_) => Resume::No,
+            _ if !self.lighting.playing => self.resume,
+            Request::Reload => Resume::Ready,
+            _ => Resume::AfterResult,
+        };
+        self.busy = self.requests.send(request).is_ok();
+    }
+
+    fn notify(&mut self, result: Result<String, String>) {
+        let problem = result.is_err();
+        let text = result.unwrap_or_else(|error| error);
+        self.notice = Some(Notice { text, problem });
+    }
+
+    fn go_on(&mut self) {
+        let State::Connected(saved) = &self.state else {
+            self.resume = Resume::No;
+            return;
+        };
+        let possible = saved.link == Link::Usb
+            && saved.lighting.mode == Lighting::CUSTOM
+            && !saved.needs_restore;
+        self.resume = Resume::No;
+        if let Some(live) = self.live.clone().filter(|_| possible) {
+            // Sent without `ask`, to keep the result of the last action on screen.
+            self.busy = self.requests.send(live).is_ok();
+        } else {
+            self.lighting.stopped(false);
+        }
+    }
+
+    fn receive(&mut self, event: Event) {
+        let result = !matches!(event, Event::State(_) | Event::Playing | Event::Stopped(_));
+        if result && self.resume == Resume::AfterResult {
+            self.resume = Resume::Ready;
+        }
+        match event {
+            Event::State(state) => {
+                self.busy = false;
+                self.state = state;
+                if self.resume == Resume::Ready {
+                    self.go_on();
+                }
+            }
+            Event::BackedUp(result) => {
+                self.profiles.refresh();
+                self.notify(match result {
+                    Ok(saved) if saved.missing.is_empty() => {
+                        Ok(format!("Full backup saved to {}", saved.path.display()))
+                    }
+                    Ok(saved) => Err(format!(
+                        "Backup saved to {}, but the keyboard did not send: {:?}",
+                        saved.path.display(),
+                        saved.missing
+                    )),
+                    Err(error) => Err(format!("Backup failed: {error}")),
+                });
+            }
+            Event::AppliedLighting(result) => {
+                let worked = result.is_ok();
+                self.notify(applied(result));
+                if worked {
+                    self.lighting.applied();
+                    self.explain_applied_gif();
+                }
+            }
+            Event::AppliedTriggers(result) => {
+                if result.is_ok() {
+                    self.triggers.revert();
+                }
+                self.notify(applied(result));
+            }
+            Event::AppliedKeys(result) => {
+                if result.is_ok() {
+                    self.keys.revert();
+                }
+                self.notify(applied(result));
+            }
+            Event::Restored(result) => {
+                self.profiles.outdated();
+                self.profiles.refresh();
+                if let Ok(written) = &result
+                    && written.contains(&Table::Lighting)
+                {
+                    self.lighting.restored();
+                }
+                self.notify(match result {
+                    Ok(_) => Ok("Done. The keyboard matches the saved file.".into()),
+                    Err(error) => Err(format!("Not restored: {error}")),
+                });
+            }
+            Event::SavedProfile(result) => {
+                if result.is_ok() {
+                    self.profiles.saved();
+                }
+                self.notify(match result {
+                    Ok(name) => Ok(format!("Profile \"{name}\" saved.")),
+                    Err(error) => Err(format!("Profile not saved: {error}")),
+                });
+            }
+            Event::Compared(path, result) => match result {
+                Ok(differs) => self.profiles.compared(&path, differs),
+                Err(error) => {
+                    self.profiles.outdated();
+                    self.notify(Err(format!("Cannot use this file: {error}")));
+                }
+            },
+            Event::Playing => {
+                self.busy = false;
+                self.lighting.playing = true;
+            }
+            Event::Stopped(result) => {
+                if result.is_err() {
+                    self.resume = Resume::No;
+                }
+                self.lighting.stopped(self.resume != Resume::No);
+                if let Err(error) = result {
+                    self.notify(Err(format!("Playing stopped: {error}")));
+                }
+            }
+        }
+    }
+
+    /// Name and connection on the left, the screens in the middle, the keyboard's state
+    /// on the right.
+    fn top_bar(&mut self, ui: &mut Ui, snapshot: Option<&Snapshot>) {
+        let bar = ui.max_rect();
+        let cell = |layout| UiBuilder::new().max_rect(bar).layout(layout);
+
+        let mut left = ui.new_child(cell(Layout::left_to_right(Align::Center)));
+        left.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.add_space(theme::GRID);
+            ui.heading("AULA F75 HE");
+            theme::note(ui, connection(&self.state));
+        });
+
+        let mut right = ui.new_child(cell(Layout::right_to_left(Align::Center)));
+        let ready = matches!(self.state, State::Connected(_)) && !self.busy;
+        let backup = Button::new("Back up keyboard");
+        if right.add_enabled(ready, backup).clicked() {
+            self.ask(Request::BackUp);
+        }
+        if right.add_enabled(ready, Button::new("Reload")).clicked() {
+            self.ask(Request::Reload);
+        }
+        if let Some(snapshot) = snapshot {
+            right.add_space(theme::GRID);
+            fact(&mut right, "Firmware", version(snapshot.info.firmware));
+            right.add_space(theme::GRID);
+            fact(&mut right, "Battery", battery(snapshot));
+        }
+        if self.busy {
+            right.spinner();
+        }
+
+        // Centered between the two, which also holds in the narrowest window.
+        let (from, to) = (left.min_rect().right(), right.min_rect().left());
+        let space = Rect::from_x_y_ranges(from..=to, bar.y_range());
+        let id = ui.scope_id().with("tabs");
+        let width: f32 = ui.data(|data| data.get_temp(id)).unwrap_or(0.0);
+        let place = space.shrink2(vec2(((space.width() - width) / 2.0).max(0.0), 0.0));
+        let builder = UiBuilder::new()
+            .max_rect(place)
+            .layout(Layout::left_to_right(Align::Center));
+        let mut tabs = ui.new_child(builder);
+        tabs.spacing_mut().item_spacing.x = 0.0;
+        for (screen, name) in [
+            (Screen::Keyboard, "Keyboard"),
+            (Screen::Lighting, "Lighting"),
+            (Screen::Triggers, "Triggers"),
+            (Screen::Keys, "Keys"),
+            (Screen::Profiles, "Profiles"),
+        ] {
+            self.tab(&mut tabs, bar, screen, name);
+        }
+        let used = tabs.min_rect().width();
+        if (used - width).abs() > 0.5 {
+            ui.data_mut(|data| data.insert_temp(id, used));
+            ui.ctx().request_repaint();
+        }
+    }
+
+    /// Text only, with a line at the bottom of the bar under the open one.
+    fn tab(&mut self, ui: &mut Ui, bar: Rect, screen: Screen, name: &str) {
+        let open = self.screen == screen;
+        let color = if open { theme::LEGEND } else { theme::MUTED };
+        let text = RichText::new(name)
+            .font(FontId::new(16.0, theme::legend()))
+            .color(color);
+        let response = ui.add(Button::selectable(open, text).fill(theme::BAR));
+        if response.clicked() {
+            self.screen = screen;
+        }
+        let mark = if open {
+            theme::LEGEND
+        } else if response.hovered() {
+            theme::CAP_EDGE
+        } else {
+            return;
+        };
+        let x = response.rect.shrink(12.0).x_range();
+        let line = Rect::from_x_y_ranges(x, bar.bottom() - 2.0..=bar.bottom());
+        ui.painter().rect_filled(line, 0, mark);
+    }
+
+    fn keyboard_screen(&self, ui: &mut Ui, snapshot: Option<&Snapshot>) {
+        let height = (ui.available_height() - FOOTER).max(0.0);
+        ui.allocate_ui(egui::vec2(ui.available_width(), height), |ui| {
+            let lit =
+                |s: &&Snapshot| s.lighting.mode == Lighting::CUSTOM && s.lighting.brightness > 0;
+            let look = Look {
+                colors: snapshot.filter(lit).map(|s| s.colors.as_slice()),
+                actuation: snapshot.map(|s| s.actuation.as_slice()),
+                ..Look::default()
+            };
+            keyboard_view::show(ui, &look);
+        });
+        ui.add_space(2.0 * theme::GRID);
+        let Some(snapshot) = snapshot else { return };
+        theme::deck(ui, FACTS_HEIGHT, &[1.0], |ui, _| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0 * theme::GRID;
+                fact(ui, "Effect", effect_name(snapshot.lighting.mode));
+                theme::note(
+                    ui,
+                    "Point at a key to see its actuation point and Rapid Trigger.",
+                );
+            });
+        });
+    }
+
+    fn edit_screen(&mut self, ui: &mut Ui, snapshot: Option<&Snapshot>) {
+        let height = (ui.available_height() - FOOTER).max(0.0);
+        let Some(snapshot) = snapshot else {
+            ui.allocate_ui(egui::vec2(ui.available_width(), height), |ui| {
+                keyboard_view::show(ui, &Look::default());
+            });
+            return;
+        };
+        match self.screen {
+            Screen::Lighting => match self.lighting.show(ui, snapshot, height) {
+                Some(Ok(request)) if !self.busy => self.ask(request),
+                Some(Err(problem)) => self.notify(Err(problem)),
+                _ => {}
+            },
+            Screen::Triggers => self.triggers.show(ui, snapshot, height),
+            _ => self.keys.show(ui, snapshot, height),
+        }
+    }
+
+    /// What an edit screen would change, or `None` on the other screens.
+    fn summary(&self) -> Option<Option<String>> {
+        match self.screen {
+            Screen::Lighting => Some(self.lighting.draft.summary()),
+            Screen::Triggers => Some(self.triggers.draft.summary()),
+            Screen::Keys => Some(self.keys.draft.summary()),
+            Screen::Keyboard | Screen::Profiles => None,
+        }
+    }
+
+    /// Unapplied changes and the last result on the left, Revert and Apply on the right.
+    fn bottom_bar(&mut self, ui: &mut Ui, snapshot: Option<&Snapshot>) {
+        let edits = snapshot.zip(self.summary());
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if let Some((snapshot, summary)) = &edits {
+                let ready = summary.is_some() && !self.busy;
+                let allowed = !snapshot.needs_restore && snapshot.info.has_tested_firmware();
+                let apply = theme::primary("Apply to keyboard");
+                if ui.add_enabled(ready && allowed, apply).clicked() {
+                    self.apply();
+                }
+                if ui.add_enabled(ready, Button::new("Revert")).clicked() {
+                    self.revert();
+                }
+                ui.add_space(2.0 * theme::GRID);
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    let two = edits.is_some() && self.notice.is_some();
+                    ui.add_space(if two { theme::GRID } else { 2.0 * theme::GRID });
+                    if let Some((_, summary)) = edits {
+                        let (text, color) = match summary {
+                            Some(changes) => (
+                                format!("You changed {changes}. Not applied yet."),
+                                theme::CHANGED,
+                            ),
+                            None => ("No changes to apply.".into(), theme::MUTED),
+                        };
+                        ui.label(RichText::new(text).color(color));
+                    }
+                    if let Some(notice) = &self.notice {
+                        let color = if notice.problem {
+                            theme::ALERT
+                        } else {
+                            theme::LEGEND
+                        };
+                        ui.label(RichText::new(&notice.text).color(color));
+                    }
+                    ui.add_space(theme::GRID);
+                });
+            });
+        });
+    }
+
+    fn link(&self) -> Option<Link> {
+        match &self.state {
+            State::Connected(snapshot) => Some(snapshot.link),
+            _ => None,
+        }
+    }
+
+    /// The keyboard can store one frame only. The app keeps a moving GIF going, and one
+    /// that was paused stays still.
+    fn explain_applied_gif(&mut self) {
+        if self.lighting.open_animation().is_none() {
+            return;
+        }
+        let text = if self.resume != Resume::No {
+            "Applied. The GIF moves while this app is open. After that, one still frame stays."
+        } else if self.link() == Some(Link::Usb) {
+            "Applied. The keyboard stores one still frame. Press Play on keyboard to make it move."
+        } else {
+            "Applied. The keyboard stores one still frame. A moving GIF needs the USB-C cable."
+        };
+        self.notify(Ok(text.into()));
+    }
+
+    fn apply(&mut self) {
+        if self.link() != Some(Link::Usb) {
+            self.lighting.pause_preview();
+        }
+        self.ask(match self.screen {
+            Screen::Lighting => Request::ApplyLighting(self.lighting.to_apply()),
+            Screen::Triggers => Request::ApplyTriggers(self.triggers.draft.clone()),
+            _ => Request::ApplyKeys(self.keys.draft.clone()),
+        });
+        if self.screen == Screen::Lighting
+            && let Some((gif, true)) = self.lighting.open_animation()
+        {
+            self.live = Some(Request::Play(gif.clone()));
+            self.resume = Resume::AfterResult;
+        }
+    }
+
+    fn revert(&mut self) {
+        match self.screen {
+            Screen::Lighting => self.lighting.revert(),
+            Screen::Triggers => self.triggers.revert(),
+            _ => self.keys.revert(),
+        }
+    }
+
+    /// Problems that stay until they are solved, right under the top bar.
+    fn alerts(&mut self, ui: &mut Ui, snapshot: Option<&Snapshot>) {
+        let alert = |text: String| RichText::new(text).color(theme::ALERT);
+        if let Some(problem) = connection_problem(&self.state) {
+            ui.label(alert(problem));
+        }
+        let Some(snapshot) = snapshot else { return };
+        if let Some(warning) = firmware_warning(&snapshot.info) {
+            ui.label(alert(warning));
+        }
+        if snapshot.needs_restore {
+            ui.horizontal(|ui| {
+                let text = "The last write was not confirmed, so Apply is off until you restore.";
+                ui.label(alert(text.into()));
+                let ready = !self.busy && snapshot.info.has_tested_firmware();
+                let restore = Button::new("Restore the backup");
+                if ui.add_enabled(ready, restore).clicked() {
+                    self.ask(Request::Restore);
+                }
+            });
+        }
+    }
+}
+
+/// A small name with its value below.
+fn fact(ui: &mut Ui, name: &str, value: String) {
+    let font = FontId::new(15.0, theme::legend());
+    let small = egui::TextStyle::Small.resolve(ui.style());
+    let width = |text: &str, font: FontId| {
+        let galley = ui
+            .painter()
+            .layout_no_wrap(text.into(), font, theme::LEGEND);
+        galley.size().x
+    };
+    // Measured first, because a row filled from the right needs the width up front.
+    let width = width(name, small).max(width(&value, font.clone())).ceil() + 1.0;
+    let size = vec2(width, 36.0);
+    ui.allocate_ui_with_layout(size, Layout::top_down(Align::Min), |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        theme::note(ui, name);
+        ui.label(RichText::new(value).font(font));
+    });
+}
+
+fn applied(result: Result<(), String>) -> Result<String, String> {
+    match result {
+        Ok(()) => Ok("Applied. The keyboard confirmed the change.".into()),
+        Err(error) => Err(format!("Not applied: {error}")),
+    }
+}
+
+fn version(firmware: u16) -> String {
+    format!("{}.{:02}", firmware / 100, firmware % 100)
+}
+
+/// Shown on every screen while the keyboard runs firmware this app was not checked on.
+fn firmware_warning(info: &DeviceInfo) -> Option<String> {
+    (!info.has_tested_firmware()).then(|| {
+        format!(
+            "This keyboard has firmware {}, but this app was only checked on {}. Values may be \
+             wrong. Changes are off until the app has been checked again. Backups still work.",
+            version(info.firmware),
+            version(DeviceInfo::TESTED_FIRMWARE)
+        )
+    })
+}
+
+/// Short text under the name of the app.
+fn connection(state: &State) -> &'static str {
+    match state {
+        State::Searching => "Looking for your keyboard",
+        State::Connected(snapshot) => match snapshot.link {
+            Link::Dongle => "Connected by 2.4 GHz dongle",
+            Link::Usb => "Connected by USB-C",
+        },
+        _ => "Not connected",
+    }
+}
+
+fn connection_problem(state: &State) -> Option<String> {
+    Some(match state {
+        State::Searching | State::Connected(_) => return None,
+        State::NotFound => {
+            "Keyboard not found. Plug in the 2.4 GHz dongle or a USB-C cable.".into()
+        }
+        State::HubRunning => "Aula Hub is running. Close it, and this app will connect.".into(),
+        State::Silent => {
+            "The keyboard is not answering. Press a key to wake it, and check that it is on.".into()
+        }
+        State::Failed(error) => format!("Cannot read the keyboard: {error}"),
+    })
+}
+
+fn battery(snapshot: &Snapshot) -> String {
+    match (snapshot.info.battery, snapshot.info.charging) {
+        (Some(percent), true) => format!("{percent}%, charging"),
+        (Some(percent), false) => format!("{percent}%"),
+        (None, _) => "On cable power".into(),
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        while let Ok(event) = self.events.try_recv() {
+            self.receive(event);
+        }
+        let snapshot = match &self.state {
+            State::Connected(snapshot) => Some(snapshot.clone()),
+            _ => None,
+        };
+        let snapshot = snapshot.as_deref();
+        let bar = Frame::new()
+            .fill(theme::BAR)
+            .inner_margin(Margin::symmetric(SIDE, 0));
+        Panel::top("top")
+            .exact_size(BAR_HEIGHT)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(bar)
+            .show(ui, |ui| self.top_bar(ui, snapshot));
+        let alert = connection_problem(&self.state).is_some()
+            || snapshot.is_some_and(|s| s.needs_restore || !s.info.has_tested_firmware());
+        if alert {
+            let strip = Frame::new()
+                .fill(theme::ALERT_FILL)
+                .inner_margin(Margin::symmetric(SIDE, 8));
+            Panel::top("alerts")
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(strip)
+                .show(ui, |ui| self.alerts(ui, snapshot));
+        }
+        Panel::bottom("bottom")
+            .min_size(BAR_HEIGHT)
+            .default_size(BAR_HEIGHT)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(bar)
+            .show(ui, |ui| self.bottom_bar(ui, snapshot));
+        let desk = Frame::new()
+            .fill(theme::DESK)
+            .inner_margin(Margin::symmetric(SIDE, 16));
+        CentralPanel::default()
+            .frame(desk)
+            .show(ui, |ui| match self.screen {
+                Screen::Keyboard => self.keyboard_screen(ui, snapshot),
+                Screen::Lighting | Screen::Triggers | Screen::Keys => {
+                    self.edit_screen(ui, snapshot);
+                }
+                Screen::Profiles => {
+                    let ready = snapshot.is_some() && !self.busy;
+                    let blocked = snapshot.is_some_and(|s| !s.info.has_tested_firmware());
+                    if let Some(request) = self.profiles.show(ui, ready, blocked, &WRITABLE) {
+                        self.ask(request);
+                    }
+                }
+            });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{gif_import::Gif, worker};
+    use device::{Backup, MockKeyboard, Transport};
+    use egui_kittest::{
+        Harness,
+        kittest::{NodeT, Queryable},
+    };
+    use protocol::{DeadZones, KeyAction, Request as Frame, SocdMode, Table, led_color};
+    use std::{
+        io,
+        path::Path,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        },
+        thread,
+        time::Duration,
+    };
+
+    const NONE: usize = usize::MAX;
+    /// The one key held down in the ripple test.
+    static DOWN: AtomicUsize = AtomicUsize::new(NONE);
+
+    /// A mock that stays reachable from the test while the worker uses it.
+    #[derive(Clone)]
+    struct Shared(Arc<Mutex<MockKeyboard>>);
+
+    impl Transport for Shared {
+        fn link(&self) -> Link {
+            self.0.lock().unwrap().link()
+        }
+        fn send(&mut self, request: &Frame) -> io::Result<()> {
+            self.0.lock().unwrap().send(request)
+        }
+        fn receive(&mut self, timeout: Duration) -> io::Result<Option<Vec<u8>>> {
+            self.0.lock().unwrap().receive(timeout)
+        }
+        fn pause(&mut self, duration: Duration) {
+            self.0.lock().unwrap().pause(duration);
+        }
+    }
+
+    struct Window {
+        harness: Harness<'static, App>,
+        keyboard: Shared,
+        backups: tempfile::TempDir,
+    }
+
+    /// The window wired to a worker as in `main`, with a mock holding the tables read
+    /// from the real keyboard.
+    fn window(plugged_in: bool, setup: impl FnOnce(&mut MockKeyboard)) -> Window {
+        window_on(Link::Dongle, plugged_in, || false, setup)
+    }
+
+    fn window_on(
+        link: Link,
+        plugged_in: bool,
+        hub_running: fn() -> bool,
+        setup: impl FnOnce(&mut MockKeyboard),
+    ) -> Window {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../protocol/tests/fixtures/full-backup.json");
+        let real = Backup::load(&file).unwrap();
+        let tables = Table::ALL.map(|table| (table, real.table(table).unwrap().to_vec()));
+        let mut mock = MockKeyboard::new(link, &tables);
+        setup(&mut mock);
+        let keyboard = Shared(Arc::new(Mutex::new(mock)));
+
+        let (request_tx, request_rx) = mpsc::channel();
+        let (event_tx, event_rx) = mpsc::channel();
+        let backups = tempfile::tempdir().unwrap();
+        let folders = Folders {
+            backups: backups.path().to_owned(),
+            profiles: backups.path().join("profiles"),
+        };
+        let config = worker::Config {
+            backup_dir: folders.backups.clone(),
+            profile_dir: folders.profiles.clone(),
+            hub_running,
+            writable: WRITABLE.to_vec(),
+            live: true,
+            pressed: || match DOWN.load(Ordering::Relaxed) {
+                NONE => vec![],
+                key => vec![key],
+            },
+        };
+        let connected = keyboard.clone();
+        thread::spawn(move || {
+            let connect = || Ok(plugged_in.then(|| connected.clone()));
+            let available = || Ok(plugged_in.then(|| connected.link()));
+            worker::run(connect, available, &config, &request_rx, |event| {
+                let _ = event_tx.send(event);
+            });
+        });
+        let harness = Harness::builder()
+            .with_size([1120.0, 760.0])
+            .build_eframe(|cc| {
+                theme::apply(&cc.egui_ctx);
+                App::new(request_tx, event_rx, folders)
+            });
+        Window {
+            harness,
+            keyboard,
+            backups,
+        }
+    }
+
+    impl Window {
+        fn wait_for(&mut self, text: &str) {
+            for _ in 0..300 {
+                self.harness.step();
+                if self.harness.query_by_label_contains(text).is_some() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            panic!("never showed {text:?}");
+        }
+
+        fn click(&mut self, label: &str) {
+            self.harness.get_by_label(label).click();
+            self.harness.step();
+            self.harness.step();
+        }
+
+        fn color(&self, index: usize) -> [u8; 3] {
+            led_color(
+                self.keyboard.0.lock().unwrap().table(Table::PerKeyRgb),
+                index,
+            )
+            .unwrap()
+        }
+
+        fn write_opcodes(&self) -> Vec<u8> {
+            self.keyboard.0.lock().unwrap().write_opcodes()
+        }
+
+        /// Connected, on the Lighting screen.
+        fn lighting(setup: impl FnOnce(&mut MockKeyboard)) -> Self {
+            let mut window = window(true, setup);
+            window.wait_for("Connected by 2.4 GHz dongle");
+            window.click("Lighting");
+            window
+        }
+    }
+
+    #[test]
+    fn shows_the_connected_keyboard() {
+        let mut window = window(true, |_| {});
+        window.wait_for("Connected by 2.4 GHz dongle");
+        for text in [
+            "99%",
+            "1.55",
+            "Custom per-key",
+            "Right Shift",
+            "PgDn",
+            "Up arrow",
+        ] {
+            assert!(
+                window.harness.query_by_label(text).is_some(),
+                "{text} is missing"
+            );
+        }
+    }
+
+    #[test]
+    fn backup_button_saves_a_full_backup_without_writing_to_the_keyboard() {
+        let mut window = window(true, |_| {});
+        window.wait_for("Connected by 2.4 GHz dongle");
+        window.click("Back up keyboard");
+        window.wait_for("Full backup saved to");
+        let files: Vec<_> = window.backups.path().read_dir().unwrap().collect();
+        assert_eq!(files.len(), 1);
+        let saved = Backup::load(&files[0].as_ref().unwrap().path()).unwrap();
+        assert!(saved.missing().is_empty());
+        assert!(window.write_opcodes().is_empty());
+    }
+
+    #[test]
+    fn warns_on_every_screen_only_when_the_firmware_is_not_the_tested_one() {
+        const SCREENS: [&str; 5] = ["Lighting", "Triggers", "Keys", "Profiles", "Keyboard"];
+        let mut window = window(true, |mock| mock.set_firmware(0x60, 1));
+        window.wait_for("This keyboard has firmware 1.60, but this app was only checked on 1.55.");
+        for screen in SCREENS {
+            window.click(screen);
+            let warning = window
+                .harness
+                .query_by_label_contains("only checked on 1.55");
+            assert!(warning.is_some(), "missing on {screen}");
+        }
+
+        let mut window = Window::lighting(|_| {});
+        for screen in SCREENS {
+            window.click(screen);
+            let warning = window.harness.query_by_label_contains("only checked on");
+            assert!(warning.is_none(), "shown on {screen}");
+        }
+    }
+
+    #[test]
+    fn untested_firmware_turns_off_every_button_that_writes() {
+        let mut window = window_on(Link::Usb, true, || false, |mock| mock.set_firmware(0x60, 1));
+        window.wait_for("Changes are off");
+        let off = |window: &Window, label: &str| {
+            let button = window.harness.get_by_label(label);
+            button.accesskit_node().is_disabled()
+        };
+        window.click("Triggers");
+        window.click("Q");
+        window.click("Rapid Trigger");
+        window.wait_for("Not applied yet.");
+        assert!(off(&window, "Apply to keyboard"));
+        assert!(!off(&window, "Revert"));
+
+        window.click("Lighting");
+        window.wait_for("Off on this firmware.");
+        assert!(off(&window, "Start Dark Ripple"));
+
+        assert!(!off(&window, "Back up keyboard"));
+        window.click("Back up keyboard");
+        window.wait_for("Full backup saved");
+        window.click("Profiles");
+        window.click("Name");
+        let name = window.harness.get_by_label("Name");
+        name.type_text("Old");
+        window.harness.step();
+        window.click("Save profile");
+        window.wait_for("Profile \"Old\" saved.");
+        // Other settings on the same keyboard, so the profile has something to change.
+        let info = window.table(Table::Info);
+        *window.keyboard.0.lock().unwrap() = MockKeyboard::new(Link::Usb, &[(Table::Info, info)]);
+        window.click("Old");
+        window.wait_for("Would change:");
+        assert!(off(&window, "Apply to keyboard"));
+        assert!(window.write_opcodes().is_empty());
+    }
+
+    /// Everything with text or a function, with its place in the window.
+    fn places(window: &Window) -> Vec<(String, Rect)> {
+        let nodes = window.harness.query_all_by(|node| {
+            use egui::Role::{Button, CheckBox, ColorWell, ComboBox, Label, Slider, TextInput};
+            let wanted = [
+                Button, CheckBox, ColorWell, ComboBox, Label, Slider, TextInput,
+            ];
+            wanted.contains(&node.role())
+        });
+        nodes
+            .map(|node| {
+                let access = node.accesskit_node();
+                let name = access.label().or(access.value()).unwrap_or_default();
+                (format!("{:?} {name}", access.role()), node.rect())
+            })
+            .filter(|(_, rect)| rect.is_positive())
+            .collect()
+    }
+
+    /// Nothing may leave the window or cover something else.
+    fn assert_tidy(window: &Window, size: egui::Vec2) {
+        let places = places(window);
+        let inside = Rect::from_min_size(egui::Pos2::ZERO, size).expand(0.5);
+        for (index, (name, rect)) in places.iter().enumerate() {
+            assert!(inside.contains_rect(*rect), "{name} {rect} leaves {size}");
+            for (other, covered) in &places[index + 1..] {
+                let nested = rect.contains_rect(*covered) || covered.contains_rect(*rect);
+                let common = rect.intersect(*covered);
+                let touching = common.width() < 1.0 || common.height() < 1.0;
+                assert!(
+                    nested || touching,
+                    "{name} {rect} covers {other} {covered} at {size}"
+                );
+            }
+        }
+    }
+
+    const SIZES: [egui::Vec2; 3] = [
+        vec2(1080.0, 640.0),
+        vec2(1120.0, 760.0),
+        vec2(1920.0, 1040.0),
+    ];
+
+    #[test]
+    fn the_lighting_screen_fits_every_window_size_when_it_is_fullest() {
+        for firmware in [0x55, 0x60] {
+            let mut window = window_on(
+                Link::Usb,
+                true,
+                || false,
+                |mock| {
+                    mock.set_firmware(firmware, 1);
+                },
+            );
+            window.wait_for("Connected by USB-C");
+            window.click("Lighting");
+            let State::Connected(saved) = &window.harness.state().state else {
+                panic!("connected");
+            };
+            let saved = saved.clone();
+            let gif = Gif {
+                name: "a file with quite a long name.gif".into(),
+                frames: vec![vec![[1, 2, 3]; 80]; 110],
+                delays: vec![Duration::from_millis(100); 110],
+            };
+            window.harness.state_mut().lighting.open_gif(&saved, gif);
+            window.click("One color");
+            window.click("Back up keyboard");
+            window.wait_for("Full backup saved");
+            for size in SIZES {
+                window.harness.set_size(size);
+                window.harness.run_steps(4);
+                assert_tidy(&window, size);
+            }
+        }
+    }
+
+    #[test]
+    fn the_keyboard_never_moves_between_screens() {
+        let mut window = window(true, |_| {});
+        window.wait_for("Connected by 2.4 GHz dongle");
+        for size in SIZES {
+            window.harness.set_size(size);
+            let mut corners = vec![];
+            for screen in ["Keyboard", "Lighting", "Triggers", "Keys"] {
+                window.click(screen);
+                window.harness.run_steps(2);
+                let place = |key| window.harness.get_by_label(key).rect();
+                corners.push((place("Esc"), place("Right arrow")));
+            }
+            assert!(
+                corners.iter().all(|c| *c == corners[0]),
+                "{size}: {corners:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_other_screens_fit_every_window_size_when_they_are_fullest() {
+        for firmware in [0x55, 0x60] {
+            let mut window = window(true, |mock| mock.set_firmware(firmware, 1));
+            window.wait_for("Connected by 2.4 GHz dongle");
+            let check = |window: &mut Window| {
+                for size in SIZES {
+                    window.harness.set_size(size);
+                    window.harness.run_steps(4);
+                    assert_tidy(window, size);
+                }
+            };
+            check(&mut window);
+
+            window.click("Triggers");
+            check(&mut window);
+            window.click("Q");
+            window.click("Rapid Trigger");
+            window.click("W");
+            window.wait_for("Selected keys differ.");
+            let saved = window.saved();
+            let triggers = &mut window.harness.state_mut().triggers;
+            // The switch with the longest name.
+            triggers.edit_selected(&saved, |key| key.axis = 2);
+            check(&mut window);
+
+            window.click("Keys");
+            check(&mut window);
+            let keys = &mut window.harness.state_mut().keys;
+            keys.pair(&saved, 49, 51, SocdMode::Last);
+            window.click("D");
+            window.wait_for("When both are held");
+            check(&mut window);
+            window.click("While holding Fn");
+            check(&mut window);
+
+            window.click("Profiles");
+            check(&mut window);
+            let profiles = &mut window.harness.state_mut().profiles;
+            profiles.select_for_test("a profile with a name of forty letters..", &Table::ALL);
+            check(&mut window);
+        }
+    }
+
+    #[test]
+    fn explains_a_missing_and_a_sleeping_keyboard() {
+        window(false, |_| {}).wait_for("Keyboard not found");
+        window(true, |mock| mock.silent = Some(Table::Info))
+            .wait_for("The keyboard is not answering");
+    }
+
+    #[test]
+    fn follows_the_cable_within_seconds_and_keeps_the_draft() {
+        let mut window = Window::lighting(|_| {});
+        window.click("Q");
+        window.keyboard.0.lock().unwrap().link = Link::Usb;
+        window.wait_for("Connected by USB-C");
+        window.wait_for("You changed 1 key. Not applied yet.");
+        window.keyboard.0.lock().unwrap().link = Link::Dongle;
+        window.wait_for("Connected by 2.4 GHz dongle");
+    }
+
+    #[test]
+    fn stays_off_the_keyboard_while_aula_hub_runs() {
+        use std::sync::atomic::AtomicBool;
+        static HUB: AtomicBool = AtomicBool::new(true);
+        let mut window = window_on(Link::Dongle, true, || HUB.load(Ordering::Relaxed), |_| {});
+        window.wait_for("Aula Hub is running. Close it");
+        assert!(window.keyboard.0.lock().unwrap().sent.is_empty());
+        HUB.store(false, Ordering::Relaxed);
+        window.wait_for("Connected by 2.4 GHz dongle");
+        HUB.store(true, Ordering::Relaxed);
+        window.keyboard.0.lock().unwrap().sent.clear();
+        window.click("Reload");
+        window.wait_for("Aula Hub is running. Close it");
+        assert!(window.keyboard.0.lock().unwrap().sent.is_empty());
+    }
+
+    #[test]
+    fn painting_stays_a_draft_until_apply() {
+        let mut window = Window::lighting(|_| {});
+        let before = window.color(33);
+        window.click("Q");
+        window.wait_for("You changed 1 key. Not applied yet.");
+        assert!(window.harness.query_by_label("Q, changed").is_some());
+        assert!(window.write_opcodes().is_empty());
+
+        window.click("Revert");
+        window.wait_for("No changes to apply.");
+        assert!(window.harness.query_by_label("Q, changed").is_none());
+
+        window.click("Q");
+        window.click("Apply to keyboard");
+        window.wait_for("Applied.");
+        window.wait_for("No changes to apply.");
+        assert_eq!(
+            (before, window.color(33)),
+            ([0x69, 0x11, 0xF9], [255, 255, 255])
+        );
+        assert_eq!(window.write_opcodes(), [0x24], "the effect was not touched");
+        assert!(window.backups.path().join("writes.jsonl").exists());
+    }
+
+    #[test]
+    fn trigger_edits_change_only_the_selected_keys() {
+        let mut window = Window::lighting(|_| {});
+        window.click("Triggers");
+        let before = window
+            .keyboard
+            .0
+            .lock()
+            .unwrap()
+            .table(Table::Actuation)
+            .to_vec();
+        window.click("Select WASD");
+        window.click("W, selected");
+        window.click("Q");
+        window.wait_for("4 keys selected.");
+        window.click("Rapid Trigger");
+        window.wait_for("You changed 4 keys. Not applied yet.");
+        let State::Connected(saved) = window.harness.state().state.clone() else {
+            panic!()
+        };
+        window
+            .harness
+            .state_mut()
+            .triggers
+            .edit_selected(&saved, |key| key.trigger = 100);
+        assert!(window.write_opcodes().is_empty());
+        window.click("Apply to keyboard");
+        window.wait_for("Applied.");
+
+        let mut expected = before;
+        for index in [33, 49, 50, 51] {
+            expected[index * 8..index * 8 + 8].copy_from_slice(&[6, 0, 100, 0, 30, 0, 30, 0]);
+        }
+        assert_eq!(
+            window.keyboard.0.lock().unwrap().table(Table::Actuation),
+            expected
+        );
+        assert_eq!(window.write_opcodes(), [0x27]);
+
+        window.click("Rapid Trigger");
+        window.wait_for("You changed 4 keys.");
+        window.click("Revert");
+        window.wait_for("No changes to apply.");
+    }
+
+    #[test]
+    fn the_switch_picker_changes_only_the_switch_of_selected_keys() {
+        let mut window = Window::lighting(|_| {});
+        window.click("Triggers");
+        let mut expected = window.table(Table::Actuation);
+        assert!(window.harness.query_by_label("Fitted switch").is_none());
+        window.click("Q");
+        let combo = egui::Role::ComboBox;
+        window
+            .harness
+            .get_by_role_and_label(combo, "Fitted switch")
+            .click();
+        window.wait_for("Dragon King Magnetic");
+        window.click("Dragon King Magnetic");
+        window.wait_for("You changed 1 key. Not applied yet.");
+        assert!(window.write_opcodes().is_empty());
+        window.click("Apply to keyboard");
+        window.wait_for("Applied.");
+        expected[33 * 8] = 1;
+        assert_eq!(window.table(Table::Actuation), expected);
+        assert_eq!(window.write_opcodes(), [0x27]);
+
+        // The first selected key is already Black King, and Q must still follow.
+        window.click("Select all");
+        window
+            .harness
+            .get_by_role_and_label(combo, "Fitted switch")
+            .click();
+        window.harness.step();
+        window.harness.step();
+        let choices = window.harness.get_all_by_label("Black King Magnetic");
+        choices.last().unwrap().click();
+        window.wait_for("You changed 1 key. Not applied yet.");
+    }
+
+    #[test]
+    fn dead_zones_are_written_alone_and_bad_values_never_are() {
+        let mut window = Window::lighting(|_| {});
+        window.click("Triggers");
+        let State::Connected(saved) = window.harness.state().state.clone() else {
+            panic!()
+        };
+        let try_zones = |window: &mut Window, top, bottom| {
+            let draft = &mut window.harness.state_mut().triggers.draft;
+            draft.set_dead_zones(saved.dead_zones, DeadZones { top, bottom });
+            window.harness.step();
+            window.click("Apply to keyboard");
+        };
+        try_zones(&mut window, 51, 30);
+        window.wait_for("Not applied: the top dead zone is out of range");
+        assert!(window.write_opcodes().is_empty());
+        try_zones(&mut window, 10, 30);
+        window.wait_for("Applied.");
+        assert_eq!(window.write_opcodes(), [0x21]);
+        let mock = window.keyboard.0.lock().unwrap();
+        assert_eq!(
+            mock.table(Table::GameMode)[5..15],
+            [6, 0, 0, 10, 30, 0, 1, 0, 0, 1]
+        );
+    }
+
+    #[test]
+    fn changing_an_effect_sends_the_chosen_color_not_the_reported_one() {
+        let mut window = Window::lighting(|_| {});
+        let State::Connected(saved) = window.harness.state().state.clone() else {
+            panic!()
+        };
+        let wanted = Lighting {
+            mode: 1,
+            ..saved.lighting.clone()
+        };
+        window
+            .harness
+            .state_mut()
+            .lighting
+            .draft
+            .set_lighting(&saved.lighting, &wanted);
+        window.harness.step();
+        window.click("One color");
+        window.click("Apply to keyboard");
+        window.wait_for("Applied.");
+        let last_write = |window: &Window| {
+            let mock = window.keyboard.0.lock().unwrap();
+            mock.sent.iter().rfind(|frame| frame[1] == 0x23).unwrap()[8..20].to_vec()
+        };
+        assert_eq!(
+            last_write(&window),
+            [1, 255, 0, 0, 255, 0, 0, 0, 0, 5, 4, 0]
+        );
+
+        // A later change to something else must keep the red.
+        let State::Connected(saved) = window.harness.state().state.clone() else {
+            panic!()
+        };
+        let dimmer = Lighting {
+            brightness: 2,
+            ..saved.lighting.clone()
+        };
+        window
+            .harness
+            .state_mut()
+            .lighting
+            .draft
+            .set_lighting(&saved.lighting, &dimmer);
+        window.harness.step();
+        window.click("Apply to keyboard");
+        window.wait_for("Applied.");
+        assert_eq!(
+            last_write(&window),
+            [1, 255, 0, 0, 255, 0, 0, 0, 0, 2, 4, 0]
+        );
+    }
+
+    #[test]
+    fn an_open_gif_plays_on_screen_until_paused_and_apply_stores_the_frame_on_screen() {
+        let mut window = Window::lighting(|_| {});
+        let saved = window.saved();
+        let gif = Gif {
+            name: "test.gif".into(),
+            frames: [10, 20, 30].map(|red| vec![[red, 0, 0]; 80]).to_vec(),
+            delays: vec![Duration::from_millis(100); 3],
+        };
+        window.harness.state_mut().lighting.open_gif(&saved, gif);
+        let on_screen = |window: &Window| {
+            let draft = &window.harness.state().lighting.draft;
+            draft.color(&saved.colors, 0)[0]
+        };
+        let mut seen = vec![];
+        for _ in 0..40 {
+            window.harness.step();
+            seen.push(on_screen(&window));
+        }
+        seen.dedup();
+        assert!(
+            seen.windows(4).any(|part| part == [10, 20, 30, 10]),
+            "{seen:?}"
+        );
+        assert!(window.write_opcodes().is_empty());
+
+        window.click("Pause preview");
+        let paused = on_screen(&window);
+        window.harness.run_steps(20);
+        assert_eq!(on_screen(&window), paused);
+        window.click("Play preview");
+        window.harness.run_steps(3);
+        window.click("Pause preview");
+        let shown = on_screen(&window);
+        window.click("Apply to keyboard");
+        window.wait_for("Applied.");
+        assert_eq!(window.color(0), [shown, 0, 0]);
+    }
+
+    fn moving_gif() -> Gif {
+        Gif {
+            name: "test.gif".into(),
+            frames: [10, 20, 30].map(|red| vec![[red, 0, 0]; 80]).to_vec(),
+            delays: vec![Duration::from_millis(70); 3],
+        }
+    }
+
+    #[test]
+    fn a_moving_gif_keeps_moving_on_the_keyboard_after_apply() {
+        let mut window = window_on(Link::Usb, true, || false, |_| {});
+        window.wait_for("Connected by USB-C");
+        window.click("Lighting");
+        let saved = window.saved();
+        let lighting = &mut window.harness.state_mut().lighting;
+        lighting.open_gif(&saved, moving_gif());
+        window.harness.step();
+        window.click("Apply to keyboard");
+        window.wait_for("The GIF moves while this app is open.");
+        window.wait_for("Playing on the keyboard.");
+        window.wait_for("No changes to apply.");
+        let stored = window.color(0);
+        assert!([10, 20, 30].contains(&stored[0]));
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..200 {
+            window.harness.step();
+            thread::sleep(Duration::from_millis(3));
+            let mock = window.keyboard.0.lock().unwrap();
+            seen.extend(mock.live.as_ref().and_then(|live| led_color(live, 0)));
+        }
+        assert_eq!(seen.len(), 3, "{seen:?}");
+        assert!(window.harness.state().lighting.draft.summary().is_none());
+
+        // Other settings interrupt it only for a moment.
+        let moves_again = |window: &mut Window| {
+            window.wait_for("Playing on the keyboard.");
+            let live = |window: &Window| {
+                let mock = window.keyboard.0.lock().unwrap();
+                mock.live.as_ref().and_then(|live| led_color(live, 0))
+            };
+            let mut seen = std::collections::BTreeSet::new();
+            for _ in 0..200 {
+                window.harness.step();
+                thread::sleep(Duration::from_millis(3));
+                seen.extend(live(window));
+            }
+            assert_eq!(seen.len(), 3, "{seen:?}");
+            assert!(window.harness.state().lighting.playing);
+        };
+        let speed = window.table(Table::Lighting)[10];
+        let saved = window.saved();
+        let mut faster = saved.lighting.clone();
+        faster.speed = (speed + 1) % 6;
+        let draft = &mut window.harness.state_mut().lighting.draft;
+        draft.set_lighting(&saved.lighting, &faster);
+        window.harness.step();
+        window.click("Apply to keyboard");
+        window.wait_for("The GIF moves while this app is open.");
+        moves_again(&mut window);
+        assert_eq!(window.table(Table::Lighting)[10], faster.speed);
+        window.click("Back up keyboard");
+        window.wait_for("Full backup saved");
+        moves_again(&mut window);
+        window.click("Reload");
+        window.harness.run_steps(2);
+        moves_again(&mut window);
+
+        // A built-in effect ends it without an error.
+        let saved = window.saved();
+        let mut off = saved.lighting.clone();
+        off.mode = 1;
+        let draft = &mut window.harness.state_mut().lighting.draft;
+        draft.set_lighting(&saved.lighting, &off);
+        window.harness.step();
+        window.click("Apply to keyboard");
+        window.wait_for("No changes to apply.");
+        window.harness.run_steps(50);
+        thread::sleep(Duration::from_millis(100));
+        window.harness.run_steps(5);
+        assert!(!window.harness.state().lighting.playing);
+        assert!(window.harness.query_by_label_contains("stopped").is_none());
+        let saved = window.saved();
+        let mut custom = saved.lighting.clone();
+        custom.mode = Lighting::CUSTOM;
+        let draft = &mut window.harness.state_mut().lighting.draft;
+        draft.set_lighting(&saved.lighting, &custom);
+        window.harness.step();
+        window.click("Apply to keyboard");
+        window.wait_for("Press Play on keyboard");
+        window.click("Play on keyboard");
+        moves_again(&mut window);
+
+        window.click("Stop");
+        window.wait_for("Play on keyboard");
+        window.wait_for("Play preview");
+        assert_eq!(window.keyboard.0.lock().unwrap().live, None);
+        assert_eq!(window.color(0), stored);
+        // One write to the stored colors, however long the GIF ran.
+        let opcodes = window.write_opcodes();
+        assert_eq!(opcodes.iter().filter(|op| **op == 0x24).count(), 1);
+    }
+
+    #[test]
+    fn over_the_dongle_a_gif_is_applied_still_and_says_why() {
+        let mut window = Window::lighting(|_| {});
+        let saved = window.saved();
+        let lighting = &mut window.harness.state_mut().lighting;
+        lighting.open_gif(&saved, moving_gif());
+        window.harness.step();
+        window.click("Apply to keyboard");
+        window.wait_for("A moving GIF needs the USB-C cable.");
+        window.wait_for("Play preview");
+        assert_eq!(window.write_opcodes(), [0x24]);
+    }
+
+    #[test]
+    fn a_gif_frame_fills_the_draft_and_applies() {
+        let mut window = Window::lighting(|_| {});
+        let State::Connected(saved) = window.harness.state().state.clone() else {
+            panic!()
+        };
+        let gif = Gif {
+            name: "test.gif".into(),
+            frames: vec![vec![[1, 2, 3]; 80]; 4],
+            delays: vec![Duration::from_millis(70); 4],
+        };
+        window.harness.state_mut().lighting.open_gif(&saved, gif);
+        window.wait_for("You changed 80 keys. Not applied yet.");
+        assert!(
+            window
+                .harness
+                .query_by_role_and_label(egui::Role::Slider, "Frame of test.gif")
+                .is_some()
+        );
+        window.click("Apply to keyboard");
+        window.wait_for("Applied.");
+        assert_eq!((window.color(0), window.color(108)), ([1, 2, 3], [1, 2, 3]));
+        assert_eq!(
+            window.color(13),
+            [0, 0, 0],
+            "records without a key are untouched"
+        );
+    }
+
+    #[test]
+    fn a_bad_readback_blocks_apply_and_offers_a_restore() {
+        let mut window = Window::lighting(|mock| mock.corrupt = Some((Table::PerKeyRgb, 200)));
+        window.click("Q");
+        window.click("Apply to keyboard");
+        window.wait_for("did not read back as written");
+        window.wait_for("Apply is off until you restore");
+        window.wait_for("You changed 1 key");
+        let writes = window.keyboard.0.lock().unwrap().sent.len();
+        window.click("Apply to keyboard");
+        assert_eq!(window.keyboard.0.lock().unwrap().sent.len(), writes);
+
+        window.keyboard.0.lock().unwrap().corrupt = None;
+        window.click("Restore the backup");
+        window.wait_for("Done. The keyboard matches");
+        assert_eq!(window.color(33), [0x69, 0x11, 0xF9]);
+        assert!(
+            window
+                .harness
+                .query_by_label_contains("Apply is off")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_connection_lost_during_a_write_still_needs_a_restore_afterwards() {
+        let mut window = Window::lighting(|mock| mock.writes_left = Some(5));
+        window.click("Q");
+        window.click("Apply to keyboard");
+        window.wait_for("Not applied: the keyboard did not answer");
+        window.keyboard.0.lock().unwrap().writes_left = None;
+        window.wait_for("Apply is off until you restore");
+        window.click("Restore the backup");
+        window.wait_for("Done. The keyboard matches");
+    }
+
+    impl Window {
+        fn saved(&self) -> Snapshot {
+            match &self.harness.state().state {
+                State::Connected(saved) => (**saved).clone(),
+                other => panic!("{other:?}"),
+            }
+        }
+
+        fn table(&self, table: Table) -> Vec<u8> {
+            self.keyboard.0.lock().unwrap().table(table).to_vec()
+        }
+    }
+
+    #[test]
+    fn keys_are_remapped_on_their_own_layer_only() {
+        let mut window = Window::lighting(|_| {});
+        window.click("Keys");
+        window.wait_for("Experimental");
+        let (mut base, mut fn_layer) = (window.table(Table::Keymap), window.table(Table::FnKeymap));
+        let saved = window.saved();
+        window.click("Caps Lock");
+        window.wait_for("Caps Lock acts as");
+        let keys = &mut window.harness.state_mut().keys;
+        keys.remap(&saved, 48, KeyAction::Key(0x45));
+        keys.remap(&saved, 85, KeyAction::Key(0x45));
+        window.wait_for("You changed 1 key. Not applied yet.");
+        assert!(window.write_opcodes().is_empty());
+        window.click("Apply to keyboard");
+        window.wait_for("Applied.");
+        base[48 * 4..48 * 4 + 4].copy_from_slice(&[2, 0, 0x45, 0]);
+        assert_eq!(window.table(Table::Keymap), base, "the Fn key stays");
+        assert_eq!(window.write_opcodes(), [0x22]);
+
+        window.click("While holding Fn");
+        let saved = window.saved();
+        let keys = &mut window.harness.state_mut().keys;
+        keys.remap(&saved, 42, KeyAction::Media(0xE2));
+        keys.remap(&saved, 0, KeyAction::Key(0x45));
+        window.wait_for("You changed 1 key. Not applied yet.");
+        window.click("Apply to keyboard");
+        window.wait_for("Applied.");
+        fn_layer[42 * 4..42 * 4 + 4].copy_from_slice(&[3, 0xE2, 0, 0]);
+        assert_eq!(
+            window.table(Table::FnKeymap),
+            fn_layer,
+            "built-in functions stay"
+        );
+        assert_eq!(window.table(Table::Keymap), base);
+    }
+
+    #[test]
+    fn a_socd_pair_is_made_and_ended_on_both_keys() {
+        let mut window = Window::lighting(|_| {});
+        window.click("Keys");
+        let original = window.table(Table::Keymap);
+        let saved = window.saved();
+        let keys = &mut window.harness.state_mut().keys;
+        keys.pair(&saved, 49, 51, SocdMode::Last);
+        keys.pair(&saved, 49, 50, SocdMode::Last);
+        keys.pair(&saved, 1, 50, SocdMode::Last);
+        window.wait_for("You changed 2 keys. Not applied yet.");
+        window.click("Apply to keyboard");
+        window.wait_for("Applied.");
+        let mut paired = original.clone();
+        for index in [49, 51] {
+            paired[index * 4..index * 4 + 4].copy_from_slice(&[11, 3, 4, 7]);
+        }
+        assert_eq!(window.table(Table::Keymap), paired);
+
+        window.click("D");
+        window.wait_for("When both are held");
+        assert!(window.harness.query_by_label("A, selected").is_some());
+        let saved = window.saved();
+        let keys = &mut window.harness.state_mut().keys;
+        keys.remap(&saved, 51, KeyAction::Key(0x45));
+        keys.unpair(&saved, 51);
+        window.wait_for("You changed 2 keys. Not applied yet.");
+        window.click("Apply to keyboard");
+        window.wait_for("Applied.");
+        assert_eq!(window.table(Table::Keymap), original);
+    }
+
+    #[test]
+    fn a_profile_brings_back_saved_settings() {
+        let mut window = Window::lighting(|_| {});
+        window.click("Profiles");
+        window
+            .harness
+            .get_by_role_and_label(egui::Role::TextInput, "Name")
+            .click();
+        window.harness.step();
+        window
+            .harness
+            .get_by_role_and_label(egui::Role::TextInput, "Name")
+            .type_text("Game 1");
+        window.harness.step();
+        window.click("Save profile");
+        window.wait_for("Profile \"Game 1\" saved.");
+        assert!(window.write_opcodes().is_empty());
+
+        window.click("Lighting");
+        window.click("Q");
+        window.click("Apply to keyboard");
+        window.wait_for("Applied.");
+        window.keyboard.0.lock().unwrap().sent.clear();
+
+        window.click("Profiles");
+        window.click("Game 1");
+        window.wait_for("Would change: key colors.");
+        assert!(window.write_opcodes().is_empty());
+        window.click("Apply to keyboard");
+        window.wait_for("Done. The keyboard matches");
+        assert_eq!(window.color(33), [0x69, 0x11, 0xF9]);
+        assert_eq!(window.write_opcodes(), [0x24]);
+        window.click("Game 1");
+        window.wait_for("The keyboard already matches it.");
+    }
+
+    fn test_gif() -> Gif {
+        Gif {
+            name: "test.gif".into(),
+            frames: vec![vec![[1, 2, 3]; 80], vec![[4, 5, 6]; 80]],
+            delays: vec![Duration::from_millis(70); 2],
+        }
+    }
+
+    #[test]
+    fn a_gif_plays_over_usb_and_stores_nothing() {
+        let mut window = window_on(Link::Usb, true, || false, |_| {});
+        window.wait_for("Connected by USB-C");
+        window.click("Lighting");
+        let stored = window.table(Table::PerKeyRgb);
+        let saved = window.saved();
+        window
+            .harness
+            .state_mut()
+            .lighting
+            .open_gif(&saved, test_gif());
+        window.harness.step();
+        window.click("Play on keyboard");
+        window.wait_for("Playing on the keyboard.");
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..60 {
+            thread::sleep(Duration::from_millis(10));
+            let mock = window.keyboard.0.lock().unwrap();
+            seen.extend(mock.live.as_ref().and_then(|live| led_color(live, 33)));
+        }
+        assert_eq!(seen.into_iter().collect::<Vec<_>>(), [[1, 2, 3], [4, 5, 6]]);
+        window.click("Stop");
+        window.wait_for("Play on keyboard");
+        assert_eq!(window.keyboard.0.lock().unwrap().live, None);
+        assert_eq!(window.table(Table::PerKeyRgb), stored);
+        assert_eq!(window.write_opcodes(), [0x32, 0x36]);
+    }
+
+    #[test]
+    fn dark_ripple_runs_over_usb_in_one_color_and_stores_nothing() {
+        let mut window = window_on(Link::Usb, true, || false, |_| {});
+        window.wait_for("Connected by USB-C");
+        window.click("Lighting");
+        let stored = window.table(Table::PerKeyRgb);
+        window.click("One color");
+        window.click("Start Dark Ripple");
+        window.wait_for("Playing on the keyboard.");
+        let g = |window: &Window| {
+            let mock = window.keyboard.0.lock().unwrap();
+            mock.live.as_ref().and_then(|live| led_color(live, 53))
+        };
+        let shows = |window: &Window, wanted: fn([u8; 3]) -> bool| {
+            (0..200).any(|_| {
+                thread::sleep(Duration::from_millis(5));
+                g(window).is_some_and(wanted)
+            })
+        };
+        assert!(shows(&window, |color| color == [255, 0, 0]));
+        DOWN.store(53, Ordering::Relaxed);
+        assert!(shows(&window, |color| color[0] < 200 && color[1..] == [0, 0]));
+        assert!(
+            shows(&window, |color| color == [255, 0, 0]),
+            "light returns"
+        );
+        DOWN.store(NONE, Ordering::Relaxed);
+
+        window.click("Stop");
+        window.wait_for("Start Dark Ripple");
+        assert_eq!(window.keyboard.0.lock().unwrap().live, None);
+        assert_eq!(window.table(Table::PerKeyRgb), stored);
+        assert_eq!(window.write_opcodes(), [0x32, 0x36]);
+    }
+
+    #[test]
+    fn a_gif_cannot_play_over_the_dongle() {
+        let mut window = Window::lighting(|_| {});
+        let saved = window.saved();
+        window
+            .harness
+            .state_mut()
+            .lighting
+            .open_gif(&saved, test_gif());
+        window.harness.step();
+        window.click("Play on keyboard");
+        window.click("Start Dark Ripple");
+        assert!(!window.harness.state().busy, "both buttons are off");
+        window.harness.state_mut().ask(Request::Play(test_gif()));
+        window.wait_for("Playing stopped: playing a GIF on the keyboard needs the USB-C cable");
+        assert!(window.write_opcodes().is_empty());
+    }
+}

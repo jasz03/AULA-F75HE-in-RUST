@@ -1,0 +1,24 @@
+[package]
+name = "app"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "f75he"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+device = { version = "0.1.0", path = "../device" }
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "default_fonts", "glow"] }
+image = { version = "0.25.10", default-features = false, features = ["gif"] }
+protocol = { version = "0.1.0", path = "../protocol" }
+rfd = "0.18.0"
+windows-sys = { version = "0.101.0", features = ["Win32_UI_Input_KeyboardAndMouse"] }
+
+[dev-dependencies]
+egui_kittest = { version = "0.38.1", features = ["eframe"] }
+tempfile = "3.27.0"
