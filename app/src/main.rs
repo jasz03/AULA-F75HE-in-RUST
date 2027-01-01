@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod animation;
+mod animation_screen;
 mod auto_profiles;
 mod draft;
 mod front_app;
@@ -15,6 +17,7 @@ mod ripple;
 mod screen_sync;
 mod sound;
 mod theme;
+mod tray;
 mod triggers_screen;
 mod ui;
 mod worker;
@@ -30,7 +33,8 @@ use std::{
     thread,
     time::Duration,
 };
-use worker::Config;
+use tray::Tray;
+use worker::{Config, FixedKeys};
 
 fn main() -> eframe::Result {
     // Backups stay in the project folder, wherever the .exe is started from.
@@ -47,6 +51,9 @@ fn main() -> eframe::Result {
         .and_then(|()| File::create(folders.backups.join("app.lock")))
         .expect("the project folder is writable");
     if lock.try_lock().is_err() {
+        if tray::show_running() {
+            return Ok(());
+        }
         rfd::MessageDialog::new()
             .set_title("AULA F75 HE")
             .set_description("The app is already open.")
@@ -72,7 +79,9 @@ fn main() -> eframe::Result {
             let ctx = cc.egui_ctx.clone();
             front_app::watch(app_tx, move || ctx.request_repaint());
             let ctx = cc.egui_ctx.clone();
+            let fixed = FixedKeys::default();
             let config = Config {
+                fixed: fixed.clone(),
                 backup_dir: folders.backups.clone(),
                 profile_dir: folders.profiles.clone(),
                 hub_running: aula_hub_running,
@@ -95,8 +104,10 @@ fn main() -> eframe::Result {
                     },
                 );
             });
+            let ctx = cc.egui_ctx.clone();
+            let tray = Tray::start(move || ctx.request_repaint());
             Ok(Box::new(ui::App::new(
-                request_tx, event_rx, app_rx, folders,
+                request_tx, event_rx, app_rx, tray, fixed, folders,
             )))
         }),
     );

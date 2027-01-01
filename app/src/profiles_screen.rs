@@ -1,11 +1,16 @@
 //! Saved profiles and full backups, and putting them back on the keyboard.
 
 use crate::{
-    auto_profiles::{AutoProfiles, Rule},
+    auto_profiles::{AutoProfiles, Light, Rule},
+    draft::EffectColor,
+    gif_library,
+    lighting_screen::color_choice,
     theme,
     worker::Request,
 };
-use eframe::egui::{Align, Button, ComboBox, Layout, Role, ScrollArea, TextEdit, Ui, WidgetInfo};
+use eframe::egui::{
+    Align, Button, ComboBox, Layout, Role, ScrollArea, TextEdit, Ui, WidgetInfo, vec2,
+};
 use protocol::Table;
 use std::{
     fs,
@@ -16,8 +21,8 @@ use std::{
 
 const LONGEST_NAME: usize = 40;
 /// Columns of the auto profiles.
-const APP_WIDTH: f32 = 184.0;
-const PROFILE_WIDTH: f32 = 184.0;
+const APP_WIDTH: f32 = 116.0;
+const CHOICE_WIDTH: f32 = 128.0;
 
 /// Where the app keeps its files.
 #[derive(Clone)]
@@ -263,34 +268,36 @@ impl ProfilesScreen {
         ui.checkbox(&mut rules.on, "Switch profiles automatically");
         theme::note(
             ui,
-            "Changes triggers and keys, never the effect or colors. Waits until an app was in \
-             front for 3 seconds. Works while this app is open, also minimized.",
+            "For the app in front for 3 seconds. Profiles change triggers and keys, never the \
+             effect or colors. Lighting needs USB-C and the Custom per-key effect, and is not \
+             stored. Works while this app runs, also with its window closed.",
         );
         let names: Vec<String> = self.profiles.iter().map(|path| stem(path)).collect();
+        let gifs = &self.folders.gifs;
         ui.horizontal(|ui| {
             theme::label_cell(ui, "All other apps", APP_WIDTH);
-            let none = "Do not switch";
-            profile_choice(
-                ui,
-                "Profile for all other apps",
-                none,
-                &names,
-                &mut rules.others,
-            );
+            let app = "all other apps";
+            choice_cell(ui, |ui| profile_choice(ui, app, &names, &mut rules.others));
+            choice_cell(ui, |ui| {
+                light_choice(ui, app, gifs, &mut rules.others_light)
+            });
         });
+        light_color(ui, "", &mut rules.others_light);
         ui.horizontal(|ui| {
             self.add_app(ui, &mut rules.apps);
         });
         ScrollArea::vertical().id_salt("apps").show(ui, |ui| {
             ui.set_width(ui.available_width());
             rules.apps.retain_mut(|rule| {
-                ui.horizontal(|ui| {
+                let row = ui.horizontal(|ui| {
                     theme::label_cell(ui, &rule.app, APP_WIDTH);
-                    let name = format!("Profile for {}", rule.app);
-                    profile_choice(ui, &name, "Choose a profile", &names, &mut rule.profile);
+                    let (app, profile, light) = (&rule.app, &mut rule.profile, &mut rule.light);
+                    choice_cell(ui, |ui| profile_choice(ui, app, &names, profile));
+                    choice_cell(ui, |ui| light_choice(ui, app, &self.folders.gifs, light));
                     !ui.button("Remove").clicked()
-                })
-                .inner
+                });
+                light_color(ui, &rule.app, &mut rule.light);
+                row.inner
             });
         });
         if rules != self.auto.rules {
@@ -342,7 +349,11 @@ impl ProfilesScreen {
             chosen = name.map(|name| name.to_string_lossy().into_owned());
         }
         if let Some(app) = chosen.filter(|app| !self.auto.has_rule(app)) {
-            apps.push(Rule { app, profile: None });
+            apps.push(Rule {
+                app,
+                profile: None,
+                light: None,
+            });
         }
     }
 
@@ -387,16 +398,18 @@ impl ProfilesScreen {
     }
 }
 
-fn profile_choice(
-    ui: &mut Ui,
-    name: &str,
-    none: &str,
-    profiles: &[String],
-    chosen: &mut Option<String>,
-) {
-    ComboBox::from_id_salt(name)
+/// Keeps a list as wide as its column, however long the name in it is.
+fn choice_cell(ui: &mut Ui, show: impl FnOnce(&mut Ui)) {
+    let size = vec2(CHOICE_WIDTH, theme::CONTROL_HEIGHT);
+    ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), show);
+}
+
+fn profile_choice(ui: &mut Ui, app: &str, profiles: &[String], chosen: &mut Option<String>) {
+    let name = format!("Profile for {app}");
+    let none = "Keep profile";
+    ComboBox::from_id_salt(&name)
         .selected_text(chosen.clone().unwrap_or_else(|| none.into()))
-        .width(PROFILE_WIDTH)
+        .width(CHOICE_WIDTH)
         .truncate()
         .show_ui(ui, |ui| {
             ui.selectable_value(chosen, None, none);
@@ -405,7 +418,61 @@ fn profile_choice(
             }
         })
         .response
-        .widget_info(|| WidgetInfo::labeled(Role::ComboBox, true, name));
+        .widget_info(|| WidgetInfo::labeled(Role::ComboBox, true, &name));
+}
+
+fn light_name(light: Option<&Light>) -> &str {
+    match light {
+        None => "My lighting",
+        Some(Light::Off) => "No live effect",
+        Some(Light::Ripple(_)) => "Dark Ripple",
+        Some(Light::Music(_)) => "Music",
+        Some(Light::Screen) => "Screen",
+        Some(Light::Gif(name)) => name,
+    }
+}
+
+fn light_choice(ui: &mut Ui, app: &str, gifs: &Path, chosen: &mut Option<Light>) {
+    let name = format!("Lighting for {app}");
+    ComboBox::from_id_salt(&name)
+        .selected_text(light_name(chosen.as_ref()))
+        .width(CHOICE_WIDTH)
+        .truncate()
+        .show_ui(ui, |ui| {
+            let color = match chosen {
+                Some(Light::Ripple(color) | Light::Music(color)) => *color,
+                _ => EffectColor::Multicolor,
+            };
+            let lights = [
+                None,
+                Some(Light::Off),
+                Some(Light::Ripple(color)),
+                Some(Light::Music(color)),
+                Some(Light::Screen),
+            ];
+            let files = gif_library::list(gifs).into_iter().filter_map(|path| {
+                let name = path.file_name()?.to_string_lossy().into_owned();
+                Some(Some(Light::Gif(name)))
+            });
+            for light in lights.into_iter().chain(files) {
+                let text = light_name(light.as_ref()).to_owned();
+                ui.selectable_value(chosen, light, text);
+            }
+        })
+        .response
+        .widget_info(|| WidgetInfo::labeled(Role::ComboBox, true, &name));
+}
+
+/// A second row for the lighting that has a color.
+fn light_color(ui: &mut Ui, app: &str, light: &mut Option<Light>) {
+    if let Some(Light::Ripple(color) | Light::Music(color)) = light {
+        ui.push_id(app, |ui| {
+            ui.horizontal(|ui| {
+                theme::label_cell(ui, "Effect color", APP_WIDTH);
+                color_choice(ui, color, [255, 0, 0]);
+            });
+        });
+    }
 }
 
 #[cfg(test)]

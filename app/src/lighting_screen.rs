@@ -11,6 +11,7 @@ use crate::{
 use eframe::egui::{self, Button, Color32, ComboBox, Role, Sense, Slider, Ui, WidgetInfo, vec2};
 use protocol::{Lighting, Link, RECORDS, Rgb, keys};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::mpsc::{self, Receiver, TryRecvError},
     thread,
@@ -33,7 +34,7 @@ pub struct LightingScreen {
     pub draft: Draft,
     /// A live effect is running on the keyboard.
     pub playing: bool,
-    brush: Rgb,
+    pub brush: Rgb,
     /// Colors used since the app started, newest first.
     recent: Vec<Rgb>,
     /// Reads the color under the mouse. Tests replace it.
@@ -46,6 +47,10 @@ pub struct LightingScreen {
     /// The draft holds a frame of the open GIF. A moving preview never touches the draft,
     /// so that Apply cannot store a GIF over the user's own colors by accident.
     framed: bool,
+    /// Keys that keep their own color while a live effect moves on the others.
+    fixed: BTreeSet<usize>,
+    /// Clicks on the keyboard choose fixed keys instead of painting.
+    choosing: bool,
     source: Source,
     /// Color of Dark Ripple and the music bars.
     live_color: EffectColor,
@@ -85,7 +90,7 @@ pub fn effect_name(mode: u8) -> String {
     name.map_or_else(|| format!("Effect {mode}"), |name| (*name).into())
 }
 
-fn color_choice(ui: &mut Ui, color: &mut EffectColor, one: Rgb) {
+pub fn color_choice(ui: &mut Ui, color: &mut EffectColor, one: Rgb) {
     let multicolor = *color == EffectColor::Multicolor;
     if ui.selectable_label(multicolor, "Multicolor").clicked() {
         *color = EffectColor::Multicolor;
@@ -99,7 +104,7 @@ fn color_choice(ui: &mut Ui, color: &mut EffectColor, one: Rgb) {
 }
 
 /// Why live effects cannot run now, if they cannot.
-fn live_problem(saved: &Snapshot) -> Option<&'static str> {
+pub fn live_problem(saved: &Snapshot) -> Option<&'static str> {
     if !saved.info.has_tested_firmware() {
         Some("Off on this firmware.")
     } else if saved.link != Link::Usb {
@@ -123,6 +128,8 @@ impl LightingScreen {
             gif: None,
             next_frame: None,
             framed: false,
+            fixed: BTreeSet::new(),
+            choosing: false,
             source: Source::Gif,
             live_color: EffectColor::Multicolor,
             saved_gifs: gif_library::list(&gif_folder),
@@ -207,7 +214,7 @@ impl LightingScreen {
     }
 
     /// The screen picker and the recent colors. Both change `color`.
-    fn color_sources(&self, ui: &mut Ui, color: &mut Rgb) {
+    pub fn color_sources(&self, ui: &mut Ui, color: &mut Rgb) {
         ui.horizontal(|ui| {
             let pick = ui
                 .add(Button::new("Pick").sense(Sense::drag()))
@@ -241,9 +248,49 @@ impl LightingScreen {
         });
     }
 
+    /// What the fixed keys show during a live effect, with edits that are not applied yet.
+    pub fn fixed_colors(&self, saved: &Snapshot) -> BTreeMap<usize, Rgb> {
+        let color = |&index: &usize| (index, self.draft.color(&saved.colors, index));
+        self.fixed.iter().map(color).collect()
+    }
+
+    fn fixed_controls(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            theme::note(
+                ui,
+                match self.fixed.len() {
+                    0 => "No fixed keys.".into(),
+                    1 => "1 fixed key.".into(),
+                    count => format!("{count} fixed keys."),
+                },
+            );
+            let some = !self.fixed.is_empty();
+            if ui.add_enabled(some, Button::new("Clear")).clicked() {
+                self.fixed.clear();
+            }
+            if ui.button("Invert").clicked() {
+                let all: BTreeSet<usize> = keys().map(|key| key.index).collect();
+                self.fixed = &all - &self.fixed;
+            }
+        });
+        theme::note(
+            ui,
+            "Click or drag to choose keys that keep their own color while a live effect moves on \
+             the others. Right-click lets a key go.",
+        );
+    }
+
     fn color_controls(&mut self, ui: &mut Ui, saved: &Snapshot, mode: u8) {
-        theme::heading(ui, "Color");
-        if mode == 0 {
+        ui.horizontal(|ui| {
+            theme::heading(ui, "Color");
+            if mode == Lighting::CUSTOM {
+                ui.selectable_value(&mut self.choosing, false, "Paint");
+                ui.selectable_value(&mut self.choosing, true, "Fixed keys");
+            }
+        });
+        if mode == Lighting::CUSTOM && self.choosing {
+            self.fixed_controls(ui);
+        } else if mode == 0 {
             theme::note(ui, "The lighting is off.");
         } else if mode == Lighting::CUSTOM {
             ui.horizontal(|ui| {
@@ -438,6 +485,16 @@ impl LightingScreen {
         result
     }
 
+    /// Call when a GIF was saved somewhere else in the app.
+    pub fn list_gifs(&mut self) {
+        self.saved_gifs = gif_library::list(&self.gif_folder);
+    }
+
+    /// Where the library keeps the GIF called `name`.
+    pub fn gif_file(&self, name: &str) -> PathBuf {
+        self.gif_folder.join(name)
+    }
+
     fn close_gif(&mut self, saved: &Snapshot) {
         self.clear_frame(saved);
         self.gif = None;
@@ -445,10 +502,11 @@ impl LightingScreen {
         self.saved_gifs = gif_library::list(&self.gif_folder);
     }
 
-    /// Takes the GIF frame out of the draft, which leaves the colors on the keyboard.
+    /// Takes the GIF frame out of the draft, which leaves the colors on the keyboard and
+    /// those of the fixed keys.
     fn clear_frame(&mut self, saved: &Snapshot) {
         if self.framed {
-            self.paint_all(saved, keys().map(|key| saved.colors[key.index]));
+            self.paint_moving(saved, |_, index| saved.colors[index]);
             self.framed = false;
         }
     }
@@ -515,11 +573,22 @@ impl LightingScreen {
         }
     }
 
+    /// Paints all keys that are not fixed. `color` gets the place of a key in the layout
+    /// and its record number.
+    fn paint_moving(&mut self, saved: &Snapshot, color: impl Fn(usize, usize) -> Rgb) {
+        for (place, key) in keys().enumerate() {
+            if !self.fixed.contains(&key.index) {
+                let color = color(place, key.index);
+                self.draft.set_color(&saved.colors, key.index, color);
+            }
+        }
+    }
+
     /// Stops the preview and puts its frame into the draft, ready to apply or paint over.
     fn show_frame(&mut self, saved: &Snapshot) {
         if let Some((gif, frame)) = &self.gif {
             let colors = gif.frames[*frame].clone();
-            self.paint_all(saved, colors);
+            self.paint_moving(saved, |place, _| colors[place]);
             self.next_frame = None;
             self.framed = true;
         }
@@ -542,7 +611,9 @@ impl LightingScreen {
             .collect();
         if let (Some(_), Some((gif, frame))) = (self.next_frame, &self.gif) {
             for (key, color) in keys().zip(&gif.frames[*frame]) {
-                colors[key.index] = *color;
+                if !self.fixed.contains(&key.index) {
+                    colors[key.index] = *color;
+                }
             }
         }
         colors
@@ -632,26 +703,42 @@ impl LightingScreen {
 
         ui.allocate_ui(egui::vec2(ui.available_width(), keyboard_height), |ui| {
             let colors = self.colors_on_screen(saved);
+            let choosing = custom && self.choosing;
+            // A GIF on the keyboard covers what is painted, except on fixed keys.
+            let covered = self.playing && self.next_frame.is_some();
             let look = Look {
+                selected: Some(&|index| choosing && self.fixed.contains(&index)),
                 colors: (custom && lighting.brightness > 0).then_some(&colors),
                 // Marks on every key would hide the moving picture.
                 changed: Some(&|index| {
                     self.next_frame.is_none() && self.draft.keys().contains_key(&index)
                 }),
-                // A GIF on the keyboard would cover what is painted.
-                touchable: custom && !(self.playing && self.next_frame.is_some()),
+                touchable: custom && (choosing || !covered || !self.fixed.is_empty()),
                 ..Look::default()
             };
             match keyboard_view::show(ui, &look) {
-                Some(Touch::Click(index) | Touch::Drag(index)) => {
-                    if self.next_frame.is_some() {
+                Some(Touch::Click(index)) if choosing => {
+                    if !self.fixed.remove(&index) {
+                        self.fixed.insert(index);
+                    }
+                }
+                Some(Touch::Drag(index)) if choosing => {
+                    self.fixed.insert(index);
+                }
+                Some(Touch::RightClick(index)) if choosing => {
+                    self.fixed.remove(&index);
+                }
+                Some(Touch::Click(index) | Touch::Drag(index))
+                    if !covered || self.fixed.contains(&index) =>
+                {
+                    if self.next_frame.is_some() && !self.fixed.contains(&index) {
                         self.show_frame(saved);
                     }
                     self.draft.set_color(&saved.colors, index, self.brush);
                     self.used(self.brush);
                 }
                 Some(Touch::RightClick(index)) => self.brush = colors[index],
-                None => {}
+                _ => {}
             }
         });
         ui.add_space(2.0 * theme::GRID);

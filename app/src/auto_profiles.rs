@@ -1,5 +1,6 @@
-//! Which profile belongs to which app, and when to switch.
+//! Which profile and live lighting belong to which app, and when to switch.
 
+use crate::draft::EffectColor;
 use std::{fs, io, path::PathBuf};
 
 const FILE: &str = "auto-switch.txt";
@@ -7,12 +8,26 @@ const HEADER: &str = "F75 HE auto profiles";
 /// How many recently used apps are offered.
 const RECENT: usize = 12;
 
+/// Live lighting for an app. Nothing of it is stored on the keyboard.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Light {
+    /// No live effect.
+    Off,
+    Ripple(EffectColor),
+    Music(EffectColor),
+    Screen,
+    /// File name in the GIF library.
+    Gif(String),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Rule {
     /// File name of the program, such as `game.exe`.
     pub app: String,
     /// `None` until the user chooses one. Nothing is switched then.
     pub profile: Option<String>,
+    /// `None` shows what the user had chosen without rules.
+    pub light: Option<Light>,
 }
 
 /// What the user set up.
@@ -21,6 +36,7 @@ pub struct Rules {
     pub on: bool,
     /// For every app without a rule. `None` leaves the keyboard as it is.
     pub others: Option<String>,
+    pub others_light: Option<Light>,
     pub apps: Vec<Rule>,
 }
 
@@ -33,6 +49,45 @@ pub struct AutoProfiles {
     current: Option<String>,
     /// The profile to switch to as soon as the keyboard is free.
     pub waiting: Option<String>,
+    /// The lighting of the app in front, until the keyboard is free to show it.
+    pub waiting_light: Option<Option<Light>>,
+}
+
+impl Light {
+    fn to_text(&self) -> String {
+        let color = |color: &EffectColor| match color {
+            EffectColor::Multicolor => "multicolor".into(),
+            EffectColor::One([red, green, blue]) => format!("{red:02x}{green:02x}{blue:02x}"),
+        };
+        match self {
+            Light::Off => "off".into(),
+            Light::Ripple(one) => format!("ripple {}", color(one)),
+            Light::Music(one) => format!("music {}", color(one)),
+            Light::Screen => "screen".into(),
+            Light::Gif(name) => format!("gif {name}"),
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let color = |text: &str| {
+            if text == "multicolor" {
+                return Some(EffectColor::Multicolor);
+            }
+            let number = u32::from_str_radix(text, 16).ok()?;
+            let [0, red, green, blue] = number.to_be_bytes() else {
+                return None;
+            };
+            Some(EffectColor::One([red, green, blue]))
+        };
+        Some(match text.split_once(' ').unwrap_or((text, "")) {
+            ("off", "") => Light::Off,
+            ("screen", "") => Light::Screen,
+            ("ripple", one) => Light::Ripple(color(one)?),
+            ("music", one) => Light::Music(color(one)?),
+            ("gif", name) if !name.is_empty() => Light::Gif(name.into()),
+            _ => return None,
+        })
+    }
 }
 
 impl Rules {
@@ -49,15 +104,23 @@ impl Rules {
         }
     }
 
-    /// One line each, with tabs between the parts. Neither names of programs nor of
-    /// profiles can contain a tab.
+    fn light_for(&self, app: &str) -> Option<&Light> {
+        match self.find(app) {
+            Some(rule) => rule.light.as_ref(),
+            None => self.others_light.as_ref(),
+        }
+    }
+
+    /// One line each, with tabs between the parts. No file name can contain a tab.
     fn to_text(&self) -> String {
         let state = if self.on { "on" } else { "off" };
         let others = self.others.as_deref().unwrap_or_default();
-        let mut text = format!("{HEADER}\t{state}\t{others}\n");
+        let light = |light: &Option<Light>| light.as_ref().map(Light::to_text).unwrap_or_default();
+        let others_light = light(&self.others_light);
+        let mut text = format!("{HEADER}\t{state}\t{others}\t{others_light}\n");
         for rule in &self.apps {
             let profile = rule.profile.as_deref().unwrap_or_default();
-            text += &format!("{}\t{profile}\n", rule.app);
+            text += &format!("{}\t{profile}\t{}\n", rule.app, light(&rule.light));
         }
         text
     }
@@ -65,6 +128,11 @@ impl Rules {
     /// `None` if the text is not ours.
     fn parse(text: &str) -> Option<Self> {
         let profile = |name: &str| (!name.is_empty()).then(|| name.to_owned());
+        // Missing in files from before there was lighting for apps.
+        let light = |text: Option<&str>| match text {
+            None | Some("") => Some(None),
+            Some(text) => Light::parse(text).map(Some),
+        };
         let mut lines = text.lines();
         let mut first = lines.next()?.split('\t');
         if first.next()? != HEADER {
@@ -73,12 +141,14 @@ impl Rules {
         Some(Self {
             on: first.next()? == "on",
             others: profile(first.next()?),
+            others_light: light(first.next())?,
             apps: lines
                 .map(|line| {
-                    let (app, name) = line.split_once('\t')?;
+                    let mut parts = line.split('\t');
                     Some(Rule {
-                        app: app.to_owned(),
-                        profile: profile(name),
+                        app: parts.next()?.to_owned(),
+                        profile: profile(parts.next()?),
+                        light: light(parts.next())?,
                     })
                 })
                 .collect::<Option<_>>()?,
@@ -96,6 +166,7 @@ impl AutoProfiles {
             recent: Vec::new(),
             current: None,
             waiting: None,
+            waiting_light: None,
         }
     }
 
@@ -104,6 +175,8 @@ impl AutoProfiles {
         if rules.on != self.rules.on {
             self.current = None;
             self.waiting = None;
+            // Ends the lighting of a rule, if there is any.
+            self.waiting_light = Some(None);
         }
         self.rules = rules;
         fs::create_dir_all(&self.folder)?;
@@ -122,6 +195,9 @@ impl AutoProfiles {
             && self.current.as_ref() != Some(wanted)
         {
             self.waiting = Some(wanted.clone());
+        }
+        if self.rules.on {
+            self.waiting_light = Some(self.rules.light_for(&app).cloned());
         }
         self.recent.retain(|name| !name.eq_ignore_ascii_case(&app));
         self.recent.insert(0, app);
@@ -150,10 +226,12 @@ mod tests {
         let rule = |app: &str, profile: Option<&str>| Rule {
             app: app.into(),
             profile: profile.map(Into::into),
+            light: None,
         };
         Rules {
             on: true,
             others: Some("Typing".into()),
+            others_light: None,
             apps: vec![rule("Game.exe", Some("Fast")), rule("new.exe", None)],
         }
     }
@@ -199,6 +277,29 @@ mod tests {
         auto.entered("game.exe".into());
         assert_eq!(auto.waiting, None);
         assert_eq!(auto.recent, ["game.exe"]);
+    }
+
+    #[test]
+    fn every_light_is_kept_and_older_files_have_none() {
+        let red = EffectColor::One([255, 0, 16]);
+        let lights = [
+            Light::Off,
+            Light::Ripple(EffectColor::Multicolor),
+            Light::Ripple(red),
+            Light::Music(red),
+            Light::Screen,
+            Light::Gif("my cat (2).gif".into()),
+        ];
+        for light in lights {
+            let mut wanted = rules();
+            wanted.others_light = Some(light.clone());
+            wanted.apps[1].light = Some(light);
+            assert_eq!(Rules::parse(&wanted.to_text()), Some(wanted));
+        }
+        let old = "F75 HE auto profiles\ton\tTyping\nGame.exe\tFast\nnew.exe\t\n";
+        assert_eq!(Rules::parse(old), Some(rules()));
+        let bad = "F75 HE auto profiles\ton\t\tripple 12345678\n";
+        assert_eq!(Rules::parse(bad), None);
     }
 
     #[test]

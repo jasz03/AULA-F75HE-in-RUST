@@ -1,11 +1,16 @@
 //! Turns an animated GIF into per-key colors.
 
-use image::{AnimationDecoder, ImageDecoder, Limits, RgbaImage, codecs::gif::GifDecoder};
+use image::{
+    AnimationDecoder, Delay, Frame, ImageDecoder, Limits, RgbaImage,
+    codecs::gif::{GifDecoder, GifEncoder, Repeat},
+};
 use protocol::{Key, LAYOUT_SIZE, Rgb, keys};
-use std::{fs::File, io::BufReader, path::Path, time::Duration};
+use std::{fs::File, io::BufReader, ops::Range, path::Path, time::Duration};
 
 const MAX_SIDE: u32 = 4096;
-const MAX_FRAMES: usize = 1000;
+pub const MAX_FRAMES: usize = 1000;
+/// Size of the GIFs that the app writes, about 20 pixels for each key width.
+const PICTURE: (u32, u32) = (320, 123);
 /// Shortest time on show. Keeps the live frame rate well under what others report as safe.
 pub const MIN_DELAY: Duration = Duration::from_millis(70);
 
@@ -68,9 +73,8 @@ pub fn key_colors(image: &RgbaImage) -> KeyColors {
     keys().map(|key| average_under(image, &key)).collect()
 }
 
-/// Mean color of the pixels under a key. Transparent pixels count as unlit.
-fn average_under(image: &RgbaImage, key: &Key) -> Rgb {
-    let (width, height) = image.dimensions();
+/// Columns and rows of the pixels under a key in a picture of this size.
+fn pixels_under(key: &Key, (width, height): (u32, u32)) -> (Range<u32>, Range<u32>) {
     let span = |from: f32, to: f32, whole: f32, size: u32| {
         let start = ((from / whole * size as f32) as u32).min(size - 1);
         let end = ((to / whole * size as f32) as u32).clamp(start + 1, size);
@@ -78,6 +82,35 @@ fn average_under(image: &RgbaImage, key: &Key) -> Rgb {
     };
     let columns = span(key.x, key.x + key.width, LAYOUT_SIZE.0, width);
     let rows = span(key.y, key.y + 1.0, LAYOUT_SIZE.1, height);
+    (columns, rows)
+}
+
+/// Draws `gif` as a file that [`load`] reads back with exactly the same colors.
+pub fn encode(gif: &Gif) -> Result<Vec<u8>, String> {
+    let mut data = Vec::new();
+    let mut encoder = GifEncoder::new(&mut data);
+    let frames = gif.frames.iter().zip(&gif.delays).map(|(colors, delay)| {
+        let (width, height) = PICTURE;
+        let mut image = RgbaImage::from_pixel(width, height, image::Rgba([0, 0, 0, 255]));
+        for (key, [red, green, blue]) in keys().zip(colors) {
+            let (columns, rows) = pixels_under(&key, PICTURE);
+            for (x, y) in rows.flat_map(|y| columns.clone().map(move |x| (x, y))) {
+                image.put_pixel(x, y, image::Rgba([*red, *green, *blue, 255]));
+            }
+        }
+        Frame::from_parts(image, 0, 0, Delay::from_saturating_duration(*delay))
+    });
+    encoder
+        .set_repeat(Repeat::Infinite)
+        .and_then(|()| encoder.encode_frames(frames))
+        .map_err(|error| format!("Cannot write the GIF: {error}"))?;
+    drop(encoder);
+    Ok(data)
+}
+
+/// Mean color of the pixels under a key. Transparent pixels count as unlit.
+fn average_under(image: &RgbaImage, key: &Key) -> Rgb {
+    let (columns, rows) = pixels_under(key, image.dimensions());
     let (mut sum, mut count) = ([0u64; 3], 0u64);
     for y in rows {
         for x in columns.clone() {
@@ -94,7 +127,7 @@ fn average_under(image: &RgbaImage, key: &Key) -> Rgb {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::{Frame, Rgba, codecs::gif::GifEncoder};
+    use image::Rgba;
 
     fn write_gif(path: &Path, frames: Vec<RgbaImage>) {
         let mut encoder = GifEncoder::new(File::create(path).unwrap());
@@ -136,13 +169,38 @@ mod tests {
     }
 
     #[test]
+    fn a_written_gif_reads_back_exactly() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("own.gif");
+        // 80 different colors in each frame, with dark keys among them.
+        let frame = |seed: usize| {
+            let color = |place: usize| match place % 9 {
+                0 => [0; 3],
+                _ => [37, 91, 151].map(|step| ((place + seed) * step % 256) as u8),
+            };
+            (0..keys().count()).map(color).collect()
+        };
+        let gif = Gif {
+            name: "own.gif".into(),
+            frames: (0..12).map(frame).collect(),
+            delays: (0..12)
+                .map(|n| Duration::from_millis(70 + 130 * n))
+                .collect(),
+        };
+        std::fs::write(&path, encode(&gif).unwrap()).unwrap();
+        let read = load(&path).unwrap();
+        assert_eq!(read.frames, gif.frames);
+        assert_eq!(read.delays, gif.delays);
+    }
+
+    #[test]
     fn frame_delays_are_kept_but_never_too_short() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("timed.gif");
         let mut encoder = GifEncoder::new(File::create(&path).unwrap());
         for ms in [500, 30] {
             let image = RgbaImage::from_pixel(4, 4, Rgba([1, 2, 3, 255]));
-            let delay = image::Delay::from_saturating_duration(Duration::from_millis(ms));
+            let delay = Delay::from_saturating_duration(Duration::from_millis(ms));
             encoder
                 .encode_frame(Frame::from_parts(image, 0, 0, delay))
                 .unwrap();

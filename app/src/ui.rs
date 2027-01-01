@@ -1,18 +1,24 @@
 use crate::{
+    animation_screen::{AnimationScreen, Outcome},
+    auto_profiles::Light,
     keyboard_view::{self, Look},
     keys_screen::KeysScreen,
     lighting_screen::{LightingScreen, effect_name},
     profiles_screen::{Folders, ProfilesScreen},
     theme,
+    tray::{Tray, TrayEvent},
     triggers_screen::TriggersScreen,
-    worker::{Event, Request, Snapshot, State},
+    worker::{Event, FixedKeys, Request, Snapshot, State},
 };
 use eframe::egui::{
     self, Align, Button, CentralPanel, FontId, Frame, Layout, Margin, Panel, Rect, RichText, Ui,
-    UiBuilder, vec2,
+    UiBuilder, ViewportCommand, vec2,
 };
 use protocol::{DeviceInfo, Lighting, Link, Table};
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{
+    PoisonError,
+    mpsc::{Receiver, Sender},
+};
 
 /// Tables this app may write.
 pub const WRITABLE: [Table; 7] = [
@@ -37,6 +43,7 @@ const SIDE: i8 = 24;
 enum Screen {
     Keyboard,
     Lighting,
+    Animation,
     Triggers,
     Keys,
     Profiles,
@@ -52,6 +59,13 @@ enum Resume {
     Ready,
 }
 
+/// Lighting that a rule for an app started.
+struct AutoLight {
+    light: Light,
+    /// The user's own live effect, which comes back afterwards.
+    before: Option<Request>,
+}
+
 /// The result of the last action.
 struct Notice {
     text: String,
@@ -63,9 +77,15 @@ pub struct App {
     events: Receiver<Event>,
     /// Names of the apps that the user settles in.
     apps: Receiver<String>,
+    tray: Tray,
+    /// Shared with the worker, which reads it for every live frame.
+    fixed: FixedKeys,
+    /// Exit was chosen, so the window may really close.
+    exiting: bool,
     state: State,
     screen: Screen,
     lighting: LightingScreen,
+    animation: AnimationScreen,
     triggers: TriggersScreen,
     keys: KeysScreen,
     profiles: ProfilesScreen,
@@ -73,6 +93,8 @@ pub struct App {
     notice: Option<Notice>,
     /// The live effect last started.
     live: Option<Request>,
+    /// `None` while the user's own choice shows.
+    auto_light: Option<AutoLight>,
     resume: Resume,
 }
 
@@ -81,21 +103,28 @@ impl App {
         requests: Sender<Request>,
         events: Receiver<Event>,
         apps: Receiver<String>,
+        tray: Tray,
+        fixed: FixedKeys,
         folders: Folders,
     ) -> Self {
         Self {
             requests,
             events,
             apps,
+            tray,
+            fixed,
+            exiting: false,
             state: State::Searching,
             screen: Screen::Keyboard,
             lighting: LightingScreen::new(folders.gifs.clone()),
+            animation: AnimationScreen::new(folders.gifs.clone()),
             triggers: TriggersScreen::default(),
             keys: KeysScreen::default(),
             profiles: ProfilesScreen::new(folders),
             busy: false,
             notice: None,
             live: None,
+            auto_light: None,
             resume: Resume::No,
         }
     }
@@ -105,16 +134,30 @@ impl App {
     fn ask(&mut self, request: Request) {
         self.notice = None;
         self.resume = match &request {
-            Request::Play(_) | Request::Ripple(_) | Request::Music(_) | Request::Screen => {
+            Request::Play(_)
+            | Request::PlayFile(_)
+            | Request::Ripple(_)
+            | Request::Music(_)
+            | Request::Screen => {
                 self.live = Some(request.clone());
+                self.take_over_light();
                 Resume::No
             }
-            Request::Stop | Request::Restore | Request::RestoreFile(_) => Resume::No,
+            Request::Stop | Request::Restore | Request::RestoreFile(_) => {
+                self.take_over_light();
+                Resume::No
+            }
             _ if !self.lighting.playing => self.resume,
             Request::Reload => Resume::Ready,
             _ => Resume::AfterResult,
         };
         self.busy = self.requests.send(request).is_ok();
+    }
+
+    /// The user chose lighting by hand, which counts more than a rule until the next app.
+    fn take_over_light(&mut self) {
+        self.auto_light = None;
+        self.profiles.auto.waiting_light = None;
     }
 
     fn notify(&mut self, result: Result<String, String>) {
@@ -139,17 +182,73 @@ impl App {
         };
         if free && let Some(profile) = self.profiles.auto.waiting.take() {
             self.ask(Request::SwitchProfile(profile));
+        } else if free && self.live_possible() {
+            self.switch_light();
+        }
+    }
+
+    fn live_possible(&self) -> bool {
+        matches!(&self.state, State::Connected(saved) if saved.link == Link::Usb
+            && saved.lighting.mode == Lighting::CUSTOM
+            && !saved.needs_restore)
+    }
+
+    /// Shows the live lighting of the app in front, or the user's own again if it has none.
+    fn switch_light(&mut self) {
+        let Some(wanted) = self.profiles.auto.waiting_light.take() else {
+            return;
+        };
+        if wanted.as_ref() == self.auto_light.as_ref().map(|auto| &auto.light) {
+            return;
+        }
+        let playing = self.lighting.playing;
+        let before = match self.auto_light.take() {
+            Some(auto) => auto.before,
+            None => self.live.clone().filter(|_| playing),
+        };
+        let request = match &wanted {
+            None => before.clone(),
+            Some(Light::Off) => None,
+            Some(Light::Ripple(color)) => Some(Request::Ripple(*color)),
+            Some(Light::Music(color)) => Some(Request::Music(*color)),
+            Some(Light::Screen) => Some(Request::Screen),
+            Some(Light::Gif(name)) => Some(Request::PlayFile(self.lighting.gif_file(name))),
+        };
+        self.auto_light = wanted.map(|light| AutoLight { light, before });
+        // Sent without `ask`, to keep the result of the last action on screen.
+        if let Some(request) = request {
+            self.live = Some(request.clone());
+            self.busy = self.requests.send(request).is_ok();
+        } else if playing {
+            self.busy = self.requests.send(Request::Stop).is_ok();
+        }
+    }
+
+    /// Closing the window only hides it, so that live lighting and auto profiles go on.
+    fn follow_tray(&mut self, ctx: &egui::Context) {
+        while let Some(event) = self.tray.event() {
+            match event {
+                TrayEvent::Open => {
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
+                TrayEvent::Exit => {
+                    self.exiting = true;
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+            }
+        }
+        let closing = ctx.input(|input| input.viewport().close_requested());
+        if closing && !self.exiting && self.tray.shown() {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            self.tray.window_hidden();
         }
     }
 
     fn go_on(&mut self) {
-        let State::Connected(saved) = &self.state else {
-            self.resume = Resume::No;
-            return;
-        };
-        let possible = saved.link == Link::Usb
-            && saved.lighting.mode == Lighting::CUSTOM
-            && !saved.needs_restore;
+        let possible = self.live_possible();
         self.resume = Resume::No;
         if let Some(live) = self.live.clone().filter(|_| possible) {
             // Sent without `ask`, to keep the result of the last action on screen.
@@ -257,6 +356,7 @@ impl App {
             }
             Event::Stopped(result) => {
                 if result.is_err() {
+                    self.auto_light = None;
                     self.resume = Resume::No;
                 }
                 self.lighting.stopped(self.resume != Resume::No);
@@ -314,6 +414,7 @@ impl App {
         for (screen, name) in [
             (Screen::Keyboard, "Keyboard"),
             (Screen::Lighting, "Lighting"),
+            (Screen::Animation, "Animation"),
             (Screen::Triggers, "Triggers"),
             (Screen::Keys, "Keys"),
             (Screen::Profiles, "Profiles"),
@@ -378,6 +479,18 @@ impl App {
 
     fn edit_screen(&mut self, ui: &mut Ui, snapshot: Option<&Snapshot>) {
         let height = (ui.available_height() - FOOTER).max(0.0);
+        if self.screen == Screen::Animation {
+            let lighting = &mut self.lighting;
+            match self.animation.show(ui, snapshot, lighting, height) {
+                Some(Outcome::Ask(request)) if !self.busy => self.ask(request),
+                Some(Outcome::Say(result)) => {
+                    self.lighting.list_gifs();
+                    self.notify(result);
+                }
+                _ => {}
+            }
+            return;
+        }
         let Some(snapshot) = snapshot else {
             ui.allocate_ui(egui::vec2(ui.available_width(), height), |ui| {
                 keyboard_view::show(ui, &Look::default());
@@ -401,7 +514,7 @@ impl App {
             Screen::Lighting => Some(self.lighting.draft.summary()),
             Screen::Triggers => Some(self.triggers.draft.summary()),
             Screen::Keys => Some(self.keys.draft.summary()),
-            Screen::Keyboard | Screen::Profiles => None,
+            Screen::Keyboard | Screen::Animation | Screen::Profiles => None,
         }
     }
 
@@ -568,10 +681,15 @@ fn battery(snapshot: &Snapshot) -> String {
 }
 
 impl eframe::App for App {
-    /// Also runs while the window is minimized.
-    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    /// Also runs while the window is minimized or hidden.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.follow_tray(ctx);
         while let Ok(event) = self.events.try_recv() {
             self.receive(event);
+        }
+        if let State::Connected(saved) = &self.state {
+            let colors = self.lighting.fixed_colors(saved);
+            *self.fixed.lock().unwrap_or_else(PoisonError::into_inner) = colors;
         }
         self.switch_profile();
     }
@@ -617,7 +735,7 @@ impl eframe::App for App {
             .frame(desk)
             .show(ui, |ui| match self.screen {
                 Screen::Keyboard => self.keyboard_screen(ui, snapshot),
-                Screen::Lighting | Screen::Triggers | Screen::Keys => {
+                Screen::Lighting | Screen::Animation | Screen::Triggers | Screen::Keys => {
                     self.edit_screen(ui, snapshot);
                 }
                 Screen::Profiles => {
@@ -635,7 +753,7 @@ impl eframe::App for App {
 mod tests {
     use super::*;
     use crate::{
-        auto_profiles::{AutoProfiles, Rule, Rules},
+        auto_profiles::{AutoProfiles, Light, Rule, Rules},
         draft::EffectColor,
         gif_import::Gif,
         worker,
@@ -693,6 +811,7 @@ mod tests {
         keyboard: Shared,
         backups: tempfile::TempDir,
         apps: Sender<String>,
+        tray: Sender<TrayEvent>,
     }
 
     /// The window wired to a worker as in `main`, with a mock holding the tables read
@@ -724,7 +843,9 @@ mod tests {
             profiles: backups.path().join("profiles"),
             gifs: backups.path().join("gifs"),
         };
+        let fixed = FixedKeys::default();
         let config = worker::Config {
+            fixed: fixed.clone(),
             backup_dir: folders.backups.clone(),
             profile_dir: folders.profiles.clone(),
             hub_running,
@@ -749,17 +870,19 @@ mod tests {
                 let _ = event_tx.send(event);
             });
         });
+        let (icon, tray) = Tray::for_test(true);
         let harness = Harness::builder()
             .with_size([1120.0, 760.0])
             .build_eframe(|cc| {
                 theme::apply(&cc.egui_ctx);
-                App::new(request_tx, event_rx, app_rx, folders)
+                App::new(request_tx, event_rx, app_rx, icon, fixed, folders)
             });
         Window {
             harness,
             keyboard,
             backups,
             apps,
+            tray,
         }
     }
 
@@ -983,6 +1106,14 @@ mod tests {
                     assert_tidy(&window, size);
                 }
             }
+            window.click("Fixed keys");
+            window.click("Invert");
+            for size in SIZES {
+                window.harness.set_size(size);
+                window.harness.run_steps(4);
+                window.harness.get_by_label("80 fixed keys.");
+                assert_tidy(&window, size);
+            }
             let mut effect = saved.lighting.clone();
             effect.mode = 1;
             let draft = &mut window.harness.state_mut().lighting.draft;
@@ -1004,7 +1135,7 @@ mod tests {
         for size in SIZES {
             window.harness.set_size(size);
             let mut corners = vec![];
-            for screen in ["Keyboard", "Lighting", "Triggers", "Keys"] {
+            for screen in ["Keyboard", "Lighting", "Animation", "Triggers", "Keys"] {
                 window.click(screen);
                 window.harness.run_steps(2);
                 let place = |key| window.harness.get_by_label(key).rect();
@@ -1029,6 +1160,17 @@ mod tests {
                     assert_tidy(window, size);
                 }
             };
+            check(&mut window);
+
+            window.click("Animation");
+            window.click("G");
+            (0..12).for_each(|_| window.click("Copy frame"));
+            (0..9).for_each(|red| window.harness.state_mut().lighting.used([red, 0, 0]));
+            window.click("Back up keyboard");
+            window.wait_for("Full backup saved");
+            window.harness.get_by_label("Not saved");
+            check(&mut window);
+            window.click("Play preview");
             check(&mut window);
 
             window.click("Triggers");
@@ -1837,9 +1979,11 @@ mod tests {
         let rules = Rules {
             on: true,
             others: Some("Typing".into()),
+            others_light: None,
             apps: vec![Rule {
                 app: "game.exe".into(),
                 profile: Some("Game".into()),
+                light: None,
             }],
         };
         let auto = &mut window.harness.state_mut().profiles.auto;
@@ -1897,6 +2041,132 @@ mod tests {
         assert!(goes_on);
     }
 
+    /// Adds rules for lighting only: Screen for game.exe, `others` for all without a rule.
+    fn window_with_lights(link: Link, others: Option<Light>) -> Window {
+        let mut window = window_on(link, true, || false, |_| {});
+        window.wait_for("Connected by");
+        window.click("Lighting");
+        let rule = |app: &str, light| Rule {
+            app: app.into(),
+            profile: None,
+            light,
+        };
+        let rules = Rules {
+            on: true,
+            others: None,
+            others_light: others,
+            apps: vec![
+                rule("game.exe", Some(Light::Screen)),
+                rule("lost.exe", Some(Light::Gif("gone.gif".into()))),
+            ],
+        };
+        let auto = &mut window.harness.state_mut().profiles.auto;
+        auto.change(rules).unwrap();
+        window.harness.run_steps(3);
+        window
+    }
+
+    const H: usize = 54;
+
+    fn settle_in(window: &mut Window, app: &str) {
+        window.apps.send(app.into()).unwrap();
+        window.harness.run_steps(2);
+    }
+
+    #[test]
+    fn an_app_brings_its_lighting_and_leaving_ends_it_without_storing_anything() {
+        let mut window = window_with_lights(Link::Usb, None);
+        let stored = window.table(Table::PerKeyRgb);
+        settle_in(&mut window, "mail.exe");
+        assert!(!window.harness.state().busy, "nothing to change");
+        settle_in(&mut window, "game.exe");
+        assert!(shows_live(&mut window, H, [9, 8, 7]));
+        window.wait_for("Playing on the keyboard.");
+        settle_in(&mut window, "mail.exe");
+        window.wait_for("Stop brings your colors back.");
+        assert_eq!(window.keyboard.0.lock().unwrap().live, None);
+        assert_eq!(window.table(Table::PerKeyRgb), stored);
+        assert_eq!(window.write_opcodes(), [0x32, 0x36]);
+    }
+
+    #[test]
+    fn the_own_live_effect_comes_back_after_the_app() {
+        let red = Request::Ripple(EffectColor::One([255, 0, 0]));
+        let mut window = window_with_lights(Link::Usb, None);
+        window.harness.state_mut().ask(red.clone());
+        assert!(shows_live(&mut window, H, [255, 0, 0]));
+        settle_in(&mut window, "game.exe");
+        assert!(shows_live(&mut window, H, [9, 8, 7]));
+        settle_in(&mut window, "mail.exe");
+        assert!(shows_live(&mut window, H, [255, 0, 0]));
+
+        // "No live effect" stops the own one, and it stays away after Stop by hand.
+        window.click("Stop");
+        window.wait_for("Stop brings your colors back.");
+        let rules = Rules {
+            others_light: Some(Light::Off),
+            ..window.harness.state().profiles.auto.rules.clone()
+        };
+        let auto = &mut window.harness.state_mut().profiles.auto;
+        auto.change(rules).unwrap();
+        window.harness.state_mut().ask(red);
+        assert!(shows_live(&mut window, H, [255, 0, 0]));
+        settle_in(&mut window, "mail.exe");
+        window.wait_for("Stop brings your colors back.");
+    }
+
+    #[test]
+    fn stop_by_hand_wins_until_the_next_app_and_switching_off_ends_the_lighting() {
+        let mut window = window_with_lights(Link::Usb, None);
+        settle_in(&mut window, "game.exe");
+        window.wait_for("Playing on the keyboard.");
+        window.click("Stop");
+        window.wait_for("Stop brings your colors back.");
+        settle_in(&mut window, "mail.exe");
+        assert!(!window.harness.state().busy);
+        settle_in(&mut window, "game.exe");
+        window.wait_for("Playing on the keyboard.");
+        window.harness.state_mut().profiles.auto.failed().unwrap();
+        window.wait_for("Stop brings your colors back.");
+    }
+
+    #[test]
+    fn a_missing_gif_is_reported_and_the_app_goes_on() {
+        let mut window = window_with_lights(Link::Usb, None);
+        settle_in(&mut window, "lost.exe");
+        window.wait_for("Playing stopped:");
+        settle_in(&mut window, "game.exe");
+        window.wait_for("Playing on the keyboard.");
+    }
+
+    #[test]
+    fn lighting_for_apps_stays_off_over_the_dongle() {
+        let mut window = window_with_lights(Link::Dongle, None);
+        settle_in(&mut window, "game.exe");
+        window.harness.run_steps(5);
+        thread::sleep(Duration::from_millis(50));
+        window.harness.run_steps(5);
+        assert!(!window.harness.state().busy);
+        assert!(window.write_opcodes().is_empty());
+    }
+
+    #[test]
+    fn a_rule_switches_keys_and_lighting_together() {
+        let mut window = window_with_rules(Link::Usb);
+        let mut rules = window.harness.state().profiles.auto.rules.clone();
+        rules.apps[0].light = Some(Light::Screen);
+        let auto = &mut window.harness.state_mut().profiles.auto;
+        auto.change(rules).unwrap();
+        settle_in(&mut window, "game.exe");
+        assert!(shows_live(&mut window, H, [9, 8, 7]));
+        assert_eq!(window.table(Table::Keymap)[4 * q() + 2], 0x1B);
+        settle_in(&mut window, "mail.exe");
+        window.wait_for("Switched to the triggers and keys of \"Typing\".");
+        window.click("Lighting");
+        window.wait_for("Stop brings your colors back.");
+        assert_eq!(window.keyboard.0.lock().unwrap().live, None);
+    }
+
     #[test]
     fn auto_profiles_are_set_up_on_the_profiles_screen() {
         let mut window = window_with_rules(Link::Dongle);
@@ -1914,14 +2184,20 @@ mod tests {
             .unwrap()
             .click();
         window.harness.run_steps(3);
+        window.click("Lighting for shooter.exe");
+        window.click("Dark Ripple");
+        window.harness.run_steps(3);
+        window.click("One color");
         window.click("Switch profiles automatically");
         window.harness.run_steps(2);
         let wanted = Rules {
             on: true,
             others: None,
+            others_light: None,
             apps: vec![Rule {
                 app: "shooter.exe".into(),
                 profile: Some("Game".into()),
+                light: Some(Light::Ripple(EffectColor::One([255, 0, 0]))),
             }],
         };
         assert_eq!(window.harness.state().profiles.auto.rules, wanted);
@@ -1935,6 +2211,31 @@ mod tests {
         window.click("Remove");
         window.harness.run_steps(2);
         assert!(window.harness.state().profiles.auto.rules.apps.is_empty());
+
+        // Long names stay in their column.
+        let long = Rule {
+            app: "a program with a very long name.exe".into(),
+            profile: Some("a profile with quite a long name too".into()),
+            light: Some(Light::Gif("a file with quite a long name.gif".into())),
+        };
+        let rules = Rules {
+            apps: vec![long],
+            ..wanted
+        };
+        let auto = &mut window.harness.state_mut().profiles.auto;
+        auto.change(rules).unwrap();
+        for size in SIZES {
+            window.harness.set_size(size);
+            window.harness.run_steps(4);
+            assert_tidy(&window, size);
+            let places = places(&window);
+            let right = |end: &str| {
+                let found = places.iter().filter(|(name, _)| name.ends_with(end));
+                found.map(|(_, rect)| rect.right()).fold(0.0, f32::max)
+            };
+            let inside = size.x - f32::from(SIDE) - 2.0 * theme::GRID;
+            assert!(right("Remove") <= inside, "{size}");
+        }
     }
 
     fn test_gif() -> Gif {
@@ -2068,6 +2369,206 @@ mod tests {
         assert!(crate::gif_library::list(&folder).is_empty());
         assert!(folder.join("removed/dot.gif").exists());
         assert!(window.write_opcodes().is_empty());
+    }
+
+    /// Waits until the keyboard shows `color` on a key in a live frame.
+    fn shows_live(window: &mut Window, index: usize, color: [u8; 3]) -> bool {
+        (0..300).any(|_| {
+            thread::sleep(Duration::from_millis(5));
+            window.harness.step();
+            let mock = window.keyboard.0.lock().unwrap();
+            let live = mock.live.as_ref();
+            live.and_then(|live| led_color(live, index)) == Some(color)
+        })
+    }
+
+    #[test]
+    fn fixed_keys_keep_their_color_during_a_live_effect_and_nothing_is_stored() {
+        const G: usize = 53;
+        const H: usize = 54;
+        let mut window = window_on(Link::Usb, true, || false, |_| {});
+        window.wait_for("Connected by USB-C");
+        window.click("Lighting");
+        let stored = window.table(Table::PerKeyRgb);
+        let own = window.color(G);
+        window.click("Fixed keys");
+        window.click("G");
+        window.harness.get_by_label("1 fixed key.");
+        window.harness.get_by_label("G, selected");
+        window.click("Screen");
+        window.click("Start screen sync");
+        window.wait_for("Playing on the keyboard.");
+        assert!(shows_live(&mut window, H, [9, 8, 7]), "others move");
+        assert!(shows_live(&mut window, G, own), "G keeps its color");
+
+        // Painted and chosen anew while the effect goes on.
+        window.harness.state_mut().lighting.brush = [1, 2, 3];
+        window.click("Paint");
+        window.click("G");
+        assert!(shows_live(&mut window, G, [1, 2, 3]));
+        window.click("Fixed keys");
+        window.click("H");
+        assert!(shows_live(&mut window, H, window_color(&stored, H)));
+        window.click("Clear");
+        assert!(shows_live(&mut window, G, [9, 8, 7]), "moves again");
+        assert!(window.harness.state().lighting.playing);
+
+        window.click("Stop");
+        window.wait_for("Start screen sync");
+        assert_eq!(window.table(Table::PerKeyRgb), stored);
+        let opcodes = window.write_opcodes();
+        assert!(opcodes.iter().all(|op| [0x32, 0x36].contains(op)));
+    }
+
+    fn window_color(table: &[u8], index: usize) -> [u8; 3] {
+        led_color(table, index).unwrap()
+    }
+
+    #[test]
+    fn a_gif_moves_around_fixed_keys_and_a_pause_leaves_them_alone() {
+        const G: usize = 53;
+        let mut window = window_on(Link::Usb, true, || false, |_| {});
+        window.wait_for("Connected by USB-C");
+        window.click("Lighting");
+        let saved = window.saved();
+        let own = window.color(G);
+        window.click("Fixed keys");
+        window.click("G");
+        let lighting = &mut window.harness.state_mut().lighting;
+        lighting.open_gif(&saved, moving_gif());
+        assert_eq!(lighting.colors_on_screen(&saved)[G], own);
+        assert_ne!(lighting.colors_on_screen(&saved)[G + 1], own);
+        window.harness.step();
+        window.click("Play on keyboard");
+        window.wait_for("Playing on the keyboard.");
+        assert!(shows_live(&mut window, G, own));
+
+        window.harness.state_mut().lighting.brush = [1, 2, 3];
+        window.click("Paint");
+        window.click("G");
+        window.click("H");
+        assert!(shows_live(&mut window, G, [1, 2, 3]));
+        window.harness.get_by_label_contains("You changed 1 key.");
+        window.click("Stop");
+        window.wait_for("Play on keyboard");
+        window.click("Play preview");
+        window.click("Pause preview");
+        window.harness.get_by_label_contains("You changed 80 keys.");
+        let lighting = &window.harness.state().lighting;
+        assert_eq!(lighting.colors_on_screen(&saved)[G], [1, 2, 3]);
+        window.click("Play preview");
+        window.harness.get_by_label_contains("You changed 1 key.");
+    }
+
+    #[test]
+    fn an_animation_is_painted_played_and_stored_only_as_a_file() {
+        const G: usize = 53;
+        let mut window = window_on(Link::Usb, true, || false, |_| {});
+        window.wait_for("Connected by USB-C");
+        window.click("Animation");
+        window.harness.state_mut().lighting.brush = [255, 0, 0];
+        window.click("G");
+        window.click("Add frame");
+        window.harness.state_mut().lighting.brush = [0, 0, 255];
+        window.click("G");
+        window.harness.get_by_label("Frame 2 of 2");
+        window.click("Play on keyboard");
+        window.wait_for("Playing on the keyboard.");
+        assert!(shows_live(&mut window, G, [255, 0, 0]));
+        assert!(shows_live(&mut window, G, [0, 0, 255]));
+        window.click("Stop");
+        window.wait_for("Play on keyboard");
+        let opcodes = window.write_opcodes();
+        assert_eq!(opcodes, [0x32, 0x36], "nothing stored");
+
+        let save = |window: &mut Window| {
+            window.click("Save");
+            window.wait_for("Saved as Blink.gif.");
+        };
+        let field = egui::Role::TextInput;
+        window.harness.get_by_role(field).focus();
+        window.harness.step();
+        window.harness.get_by_role(field).type_text("Blink");
+        window.harness.run_steps(3);
+        save(&mut window);
+        assert!(window.harness.query_by_label("Not saved").is_none());
+
+        // A change, saved to the same file, and the file opened again.
+        window.click("Frame 1 of 2");
+        window.click("Copy frame");
+        window.harness.get_by_label("Not saved");
+        save(&mut window);
+        window.click("New");
+        window.harness.get_by_label("Frame 1 of 1");
+        window.click("Open");
+        window.click("Blink.gif");
+        window.wait_for("Frame 3 of 3");
+        window.click("Undo");
+        window.harness.get_by_label("Frame 1 of 1");
+        window.click("Lighting");
+        window.click("Saved GIFs");
+        window.harness.get_by_label("Blink.gif");
+    }
+
+    #[test]
+    fn a_long_timeline_is_reached_by_clicks_alone() {
+        let mut window = window(false, |_| {});
+        window.click("Animation");
+        (0..29).for_each(|_| window.click("Add frame"));
+        window.harness.get_by_label("Frame 30 of 30");
+        for number in (1..30).rev() {
+            window.click(&format!("Frame {number} of 30"));
+        }
+        for number in 2..=30 {
+            window.click(&format!("Frame {number} of 30"));
+        }
+        // The keyboard is not needed for painting, only for playing.
+        window.click("G");
+        window.harness.get_by_label("Not saved");
+        window.click("Play on keyboard");
+        assert!(!window.harness.state().busy);
+    }
+
+    /// Presses the X of the window and returns what the app asks Windows to do.
+    fn press_x(window: &mut Window) -> Vec<ViewportCommand> {
+        let root = egui::ViewportId::ROOT;
+        let info = window.harness.input_mut().viewports.entry(root);
+        info.or_default().events.push(egui::ViewportEvent::Close);
+        window.harness.step();
+        commands(window)
+    }
+
+    fn commands(window: &Window) -> Vec<ViewportCommand> {
+        let output = window.harness.output();
+        output.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .clone()
+    }
+
+    #[test]
+    fn closing_the_window_hides_it_and_only_exit_ends_the_app() {
+        use ViewportCommand::{CancelClose, Close, Focus, Minimized, Visible};
+        let mut window = window(true, |_| {});
+        window.wait_for("Connected by 2.4 GHz dongle");
+        assert_eq!(press_x(&mut window), [CancelClose, Visible(false)]);
+        let info = window.harness.input_mut().viewports.values_mut();
+        info.for_each(|info| info.events.clear());
+
+        window.tray.send(TrayEvent::Open).unwrap();
+        window.harness.step();
+        assert_eq!(commands(&window), [Visible(true), Minimized(false), Focus]);
+
+        window.tray.send(TrayEvent::Exit).unwrap();
+        window.harness.step();
+        assert_eq!(commands(&window), [Close]);
+        assert_eq!(press_x(&mut window), [], "closes");
+    }
+
+    #[test]
+    fn the_window_really_closes_when_there_is_no_icon() {
+        let mut window = window(true, |_| {});
+        window.harness.state_mut().tray = Tray::for_test(false).0;
+        assert_eq!(press_x(&mut window), []);
     }
 
     #[test]

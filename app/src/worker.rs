@@ -2,7 +2,7 @@
 
 use crate::{
     draft::{Draft, EffectColor, KeysDraft, Layer, TriggerDraft},
-    gif_import::{Gif, KeyColors, MIN_DELAY},
+    gif_import::{self, Gif, KeyColors, MIN_DELAY},
     music::Music,
     ripple::Ripple,
     sound::Listener,
@@ -13,9 +13,13 @@ use protocol::{
     Table, keys, led_color, set_led_color,
 };
 use std::{
+    collections::BTreeMap,
     io,
     path::{Path, PathBuf},
-    sync::mpsc::{Receiver, RecvTimeoutError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        mpsc::{Receiver, RecvTimeoutError},
+    },
     time::{Duration, Instant, SystemTime},
 };
 
@@ -34,6 +38,10 @@ const INPUT_CHECK: Duration = Duration::from_millis(10);
 /// Music sync looks for a new sound device after this much silence.
 const LISTEN_AGAIN: Duration = Duration::from_secs(2);
 
+/// Keys that keep their own color on top of every live effect, by record number. The window
+/// changes them while an effect runs.
+pub type FixedKeys = Arc<Mutex<BTreeMap<usize, Rgb>>>;
+
 /// What the worker may do, and where it saves files.
 pub struct Config {
     pub backup_dir: PathBuf,
@@ -43,6 +51,7 @@ pub struct Config {
     pub writable: Vec<Table>,
     /// Allows GIF playback and the other live effects over USB-C.
     pub live: bool,
+    pub fixed: FixedKeys,
     /// Record numbers of the keys that are down. Asked only while the ripple runs.
     pub pressed: fn() -> Vec<usize>,
     /// Key colors from the main screen. Asked only during screen sync.
@@ -67,6 +76,8 @@ pub enum Request {
     SwitchProfile(String),
     /// Plays until the next request.
     Play(Gif),
+    /// Opens a GIF file and plays it until the next request.
+    PlayFile(PathBuf),
     /// Runs Dark Ripple until the next request.
     Ripple(EffectColor),
     /// Follows the sound the PC plays until the next request.
@@ -373,9 +384,14 @@ fn live<T: Transport>(
     next
 }
 
-fn paint(colors: &mut [u8], frame: &KeyColors) {
+/// Puts `frame` into the table `colors`, with the fixed keys on top.
+fn paint(colors: &mut [u8], frame: &KeyColors, fixed: &FixedKeys) {
     for (key, color) in keys().zip(frame) {
         set_led_color(colors, key.index, *color);
+    }
+    let fixed = fixed.lock().unwrap_or_else(PoisonError::into_inner);
+    for (&index, &color) in &*fixed {
+        set_led_color(colors, index, color);
     }
 }
 
@@ -383,14 +399,15 @@ fn paint(colors: &mut [u8], frame: &KeyColors) {
 fn play<T: Transport>(
     session: &mut Session<T>,
     gif: &Gif,
+    fixed: &FixedKeys,
     requests: &Receiver<Request>,
     emit: &mut impl FnMut(Event),
 ) -> Option<Request> {
     live(session, emit, |session, mut colors| {
         for (frame, delay) in gif.frames.iter().zip(&gif.delays).cycle() {
-            paint(&mut colors, frame);
             let end = Instant::now() + *delay;
             while Instant::now() < end {
+                paint(&mut colors, frame, fixed);
                 session.show_live(&colors)?;
                 let left = end.saturating_duration_since(Instant::now());
                 match requests.recv_timeout(left.min(LIVE_REPEAT)) {
@@ -408,22 +425,23 @@ fn play<T: Transport>(
 /// whether a frame is due, and returns the frame if it is.
 fn animate<T: Transport, D: FnMut(Instant, bool) -> io::Result<Option<KeyColors>>>(
     session: &mut Session<T>,
+    fixed: &FixedKeys,
     requests: &Receiver<Request>,
     emit: &mut impl FnMut(Event),
     start: impl FnOnce() -> io::Result<D>,
 ) -> Option<Request> {
     live(session, emit, |session, mut colors| {
         let mut draw = start()?;
-        let mut shown: Option<(KeyColors, Instant)> = None;
+        let mut shown: Option<(Vec<u8>, Instant)> = None;
         loop {
             let now = Instant::now();
             let age = shown.as_ref().map(|(_, at)| now.duration_since(*at));
             if let Some(frame) = draw(now, age.is_none_or(|age| age >= MIN_DELAY))? {
-                let same = shown.as_ref().is_some_and(|(last, _)| *last == frame);
+                paint(&mut colors, &frame, fixed);
+                let same = shown.as_ref().is_some_and(|(last, _)| *last == colors);
                 if !same || age.is_none_or(|age| age >= LIVE_REPEAT) {
-                    paint(&mut colors, &frame);
                     session.show_live(&colors)?;
-                    shown = Some((frame, now));
+                    shown = Some((colors.clone(), now));
                 }
             }
             match requests.recv_timeout(INPUT_CHECK) {
@@ -539,16 +557,22 @@ fn handle<T: Transport>(
             let result = switch_profile(session, config, &name);
             emit(Event::SwitchedProfile(name, result));
         }
-        Some(Request::Play(gif)) => *next = play(session, &gif, requests, emit),
+        Some(Request::Play(gif)) => *next = play(session, &gif, &config.fixed, requests, emit),
+        Some(Request::PlayFile(path)) => match gif_import::load(&path) {
+            Ok(gif) => *next = play(session, &gif, &config.fixed, requests, emit),
+            Err(error) => emit(Event::Stopped(Err(error))),
+        },
         Some(Request::Ripple(color)) => {
             let start = || Ok(ripple(color, config.pressed));
-            *next = animate(session, requests, emit, start);
+            *next = animate(session, &config.fixed, requests, emit, start);
         }
         Some(Request::Music(color)) => {
-            *next = animate(session, requests, emit, || music(color, config.listen));
+            let start = || music(color, config.listen);
+            *next = animate(session, &config.fixed, requests, emit, start);
         }
         Some(Request::Screen) => {
-            *next = animate(session, requests, emit, || screen(config.screen));
+            let start = || screen(config.screen);
+            *next = animate(session, &config.fixed, requests, emit, start);
         }
     }
     snapshot(session)
