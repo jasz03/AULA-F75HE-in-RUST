@@ -2,12 +2,17 @@
 
 use crate::Key;
 
+/// Records in table 0x18.
+pub(crate) const DKS_RECORDS: u8 = 64;
+
 /// Usage that switches to the Fn layer while held.
 const FN: u8 = 0xAF;
 
-/// Which key wins while both keys of a SOCD pair are held.
+/// Which key wins while both keys of a pair are held.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SocdMode {
+    /// The key pressed deeper. Aula Hub calls it Rapid Shift and stores it as another type.
+    Deeper = 0,
     First = 1,
     Second = 2,
     Last = 3,
@@ -15,11 +20,12 @@ pub enum SocdMode {
 }
 
 impl SocdMode {
-    pub const ALL: [SocdMode; 4] = [
+    pub const ALL: [SocdMode; 5] = [
         SocdMode::Last,
         SocdMode::First,
         SocdMode::Second,
         SocdMode::Neither,
+        SocdMode::Deeper,
     ];
 }
 
@@ -36,6 +42,16 @@ pub enum KeyAction {
         first: u8,
         second: u8,
     },
+    /// Sends `hold` if kept down longer than `delay` times 10 ms, and `tap` if not.
+    HoldTap {
+        hold: u8,
+        tap: u8,
+        delay: u8,
+    },
+    /// Each press turns the repeating of a key on or off.
+    Toggle(u8),
+    /// Uses this record of table 0x18.
+    Dks(u8),
     /// Anything this app only keeps, such as the keyboard's own Fn functions.
     Other([u8; 4]),
 }
@@ -49,11 +65,16 @@ impl KeyAction {
             ([0, 0, 0, 0], _) => Self::Unset,
             ([2, 0, usage, 0], _) if usage != 0 => Self::Key(usage),
             ([3, low, high, 0], _) => Self::Media(u16::from_le_bytes([low, high])),
-            ([11, _, first, second], Some(mode)) => Self::Socd {
-                mode,
-                first,
-                second,
-            },
+            ([11, 1..=4, first, second], Some(mode)) | ([12, 0, first, second], Some(mode)) => {
+                Self::Socd {
+                    mode,
+                    first,
+                    second,
+                }
+            }
+            ([8, record, 0, 0], _) if record < DKS_RECORDS => Self::Dks(record),
+            ([9, hold, tap, delay], _) => Self::HoldTap { hold, tap, delay },
+            ([10, usage, 0, 0], _) => Self::Toggle(usage),
             (other, _) => Self::Other(other),
         }
     }
@@ -66,6 +87,14 @@ impl KeyAction {
                 let [low, high] = usage.to_le_bytes();
                 [3, low, high, 0]
             }
+            Self::Dks(record) => [8, record, 0, 0],
+            Self::HoldTap { hold, tap, delay } => [9, hold, tap, delay],
+            Self::Toggle(usage) => [10, usage, 0, 0],
+            Self::Socd {
+                mode: SocdMode::Deeper,
+                first,
+                second,
+            } => [12, 0, first, second],
             Self::Socd {
                 mode,
                 first,
@@ -106,6 +135,11 @@ impl KeyAction {
         }
     }
 
+    /// The keyboard keys, without media keys and Fn.
+    pub fn plain_keys() -> impl Iterator<Item = u8> {
+        KEYS.iter().map(|(usage, _)| *usage)
+    }
+
     /// Every action that can be given to a key.
     pub fn choices() -> impl Iterator<Item = KeyAction> {
         let keys = KEYS.iter().map(|(usage, _)| Self::Key(*usage));
@@ -144,3 +178,44 @@ const MEDIA: &[(u16, &str)] = &[
     (0xE2, "Mute"), (0xE9, "Volume up"), (0xEA, "Volume down"), (0xCD, "Play/Pause"),
     (0xB5, "Next track"), (0xB6, "Previous track"), (0x192, "Calculator"),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn advanced_keys_match_what_aula_hub_stored() {
+        let pair = KeyAction::Socd {
+            mode: SocdMode::Deeper,
+            first: 0x11,
+            second: 0x10,
+        };
+        let hold_tap = KeyAction::HoldTap {
+            hold: 0xE1,
+            tap: 0x1D,
+            delay: 40,
+        };
+        for (record, action) in [
+            ([0x09, 0xE1, 0x1D, 0x28], hold_tap),
+            ([0x0A, 0x1B, 0, 0], KeyAction::Toggle(0x1B)),
+            ([0x08, 1, 0, 0], KeyAction::Dks(1)),
+            ([0x0C, 0, 0x11, 0x10], pair),
+        ] {
+            assert_eq!(KeyAction::parse(&record), action);
+            assert_eq!(action.to_bytes(), record);
+        }
+    }
+
+    #[test]
+    fn unknown_records_are_kept_as_they_are() {
+        for record in [
+            [11, 0, 4, 7],
+            [12, 1, 4, 7],
+            [8, 64, 0, 0],
+            [8, 1, 1, 0],
+            [10, 4, 1, 0],
+        ] {
+            assert_eq!(KeyAction::parse(&record), KeyAction::Other(record));
+        }
+    }
+}

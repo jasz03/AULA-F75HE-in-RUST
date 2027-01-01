@@ -15,13 +15,14 @@ use protocol::{DeviceInfo, Lighting, Link, Table};
 use std::sync::mpsc::{Receiver, Sender};
 
 /// Tables this app may write.
-pub const WRITABLE: [Table; 6] = [
+pub const WRITABLE: [Table; 7] = [
     Table::GameMode,
     Table::Keymap,
     Table::Lighting,
     Table::PerKeyRgb,
     Table::FnKeymap,
     Table::Actuation,
+    Table::Dks,
 ];
 
 /// Space kept under the keyboard, the same on each screen so that it never moves.
@@ -1051,6 +1052,15 @@ mod tests {
             check(&mut window);
             window.click("While holding Fn");
             check(&mut window);
+            window.click("Base");
+            window.click("E");
+            for kind in ["Hold/Tap", "Toggle", "DKS"] {
+                window.click(kind);
+                check(&mut window);
+                window.click(&format!("Use {kind} on E"));
+                check(&mut window);
+                window.click("Reset key");
+            }
 
             window.click("Profiles");
             check(&mut window);
@@ -1647,6 +1657,116 @@ mod tests {
         window.click("Apply to keyboard");
         window.wait_for("Applied.");
         assert_eq!(window.table(Table::Keymap), original);
+    }
+
+    /// Picks `choice` in the list with this name.
+    fn choose(window: &mut Window, list: &str, choice: &str) {
+        let combo = egui::Role::ComboBox;
+        let list = window.harness.get_by_role_and_label(combo, list);
+        list.click();
+        window.harness.run_steps(3);
+        let row = window.harness.get_all_by_label(choice).last().unwrap();
+        // Works for rows that are scrolled out of view, too.
+        row.click_accesskit();
+        window.harness.run_steps(3);
+    }
+
+    #[test]
+    fn advanced_keys_are_stored_as_aula_hub_stores_them() {
+        let mut window = Window::lighting(|_| {});
+        window.click("Keys");
+        let (original, records) = (window.table(Table::Keymap), window.table(Table::Dks));
+        window.click("Z");
+        window.click("Hold/Tap");
+        window.click("Use Hold/Tap on Z");
+        window.click("X");
+        window.click("Toggle");
+        window.click("Use Toggle on X");
+
+        window.click("C");
+        window.click("DKS");
+        window.click("Use DKS on C");
+        choose(&mut window, "DKS key 1", "5");
+        window.click("DKS key 1, Reset: Off");
+        choose(&mut window, "DKS key 2", "6");
+        window.click("DKS key 2, Press: Off");
+        window.click("DKS key 2, Reset: Off");
+        choose(&mut window, "DKS key 3", "7");
+        window.click("DKS key 3, Bottom: Off");
+        window.click("DKS key 3, Bottom: Tap");
+        window.wait_for("You changed 3 keys. Not applied yet.");
+        assert!(window.write_opcodes().is_empty());
+        window.click("Apply to keyboard");
+        window.wait_for("Applied.");
+
+        let mut keymap = original.clone();
+        for (index, record) in [
+            (65, [0x09, 0xE1, 0x1D, 0x28]),
+            (66, [0x0A, 0x1B, 0, 0]),
+            (67, [0x08, 0, 0, 0]),
+        ] {
+            keymap[index * 4..index * 4 + 4].copy_from_slice(&record);
+        }
+        assert_eq!(window.table(Table::Keymap), keymap);
+        let mut wanted = records;
+        wanted[..16].copy_from_slice(&[
+            0x10, 0x1E, 0x1E, 0x10, 0, 0x22, 0, 0x23, 0, 0x24, 0, 0, 0x12, 0x50, 0x10, 0x03,
+        ]);
+        assert_eq!(window.table(Table::Dks), wanted);
+        assert_eq!(
+            window.write_opcodes(),
+            [0x28, 0x22],
+            "the record comes first"
+        );
+
+        // Only the record changes, and it still counts as a change of that key.
+        window.keyboard.0.lock().unwrap().sent.clear();
+        window.wait_for("DKS key 2, Press: Tap");
+        window.click("DKS key 2, Press: Tap");
+        window.wait_for("You changed 1 key. Not applied yet.");
+        window.click("Apply to keyboard");
+        window.wait_for("Applied.");
+        wanted[12] = 0x30;
+        assert_eq!(window.table(Table::Dks), wanted);
+        assert_eq!(window.write_opcodes(), [0x28]);
+
+        // A second DKS key gets a record of its own.
+        window.click("V");
+        window.click("Use DKS on V");
+        window.click("Apply to keyboard");
+        window.wait_for("Applied.");
+        assert_eq!(window.table(Table::Keymap)[68 * 4..][..4], [8, 1, 0, 0]);
+        assert_eq!(window.table(Table::Dks)[..16], wanted[..16]);
+
+        window.wait_for("DKS key 1, Press: Hold");
+        for key in ["Z", "X", "C", "V"] {
+            window.click(key);
+            window.click("Reset key");
+            window.harness.run_steps(2);
+        }
+        window.click("Apply to keyboard");
+        window.wait_for("Applied.");
+        assert_eq!(window.table(Table::Keymap), original);
+    }
+
+    #[test]
+    fn rapid_shift_is_stored_on_both_keys() {
+        let mut window = Window::lighting(|_| {});
+        window.click("Keys");
+        window.click("N");
+        choose(&mut window, "Pair with", "M");
+        choose(
+            &mut window,
+            "When both are held",
+            "Deeper key wins (Rapid Shift)",
+        );
+        window.wait_for("You changed 2 keys. Not applied yet.");
+        window.click("Apply to keyboard");
+        window.wait_for("Applied.");
+        let keymap = window.table(Table::Keymap);
+        for index in [70, 71] {
+            assert_eq!(keymap[index * 4..][..4], [0x0C, 0, 0x11, 0x10]);
+        }
     }
 
     #[test]

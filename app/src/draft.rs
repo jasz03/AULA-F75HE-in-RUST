@@ -1,6 +1,7 @@
 //! Edits that have not been applied yet.
 
-use protocol::{Actuation, DeadZones, KeyAction, Lighting, Rgb};
+use crate::worker::Snapshot;
+use protocol::{Actuation, DeadZones, Dks, KeyAction, Lighting, Rgb};
 use std::collections::BTreeMap;
 
 /// Color of a built-in effect. The keyboard never reports it, so the app can only
@@ -142,6 +143,7 @@ pub enum Layer {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct KeysDraft {
     keys: BTreeMap<(Layer, usize), KeyAction>,
+    dks: BTreeMap<u8, Dks>,
 }
 
 impl KeysDraft {
@@ -162,10 +164,29 @@ impl KeysDraft {
     }
 
     pub fn set(&mut self, layer: Layer, saved: &[KeyAction], index: usize, action: KeyAction) {
+        if let KeyAction::Dks(record) = self.action(layer, saved, index) {
+            self.dks.remove(&record);
+        }
         if saved[index] == action {
             self.keys.remove(&(layer, index));
         } else {
             self.keys.insert((layer, index), action);
+        }
+    }
+
+    /// Changed DKS records by their number.
+    pub fn dks(&self) -> &BTreeMap<u8, Dks> {
+        &self.dks
+    }
+
+    /// Gives a key of the base layer the DKS record `number` with these contents.
+    pub fn set_dks(&mut self, saved: &Snapshot, index: usize, number: u8, dks: Dks) {
+        let action = KeyAction::Dks(number);
+        self.set(Layer::Base, &saved.base, index, action);
+        if saved.dks[usize::from(number)] != dks {
+            self.dks.insert(number, dks);
+            // The key counts as changed even if only its record is.
+            self.keys.insert((Layer::Base, index), action);
         }
     }
 

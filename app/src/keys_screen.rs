@@ -1,4 +1,4 @@
-//! Remapping on both layers, and SOCD pairs.
+//! Remapping on both layers, key pairs, Hold/Tap, Toggle and DKS.
 
 use crate::{
     draft::{KeysDraft, Layer},
@@ -6,14 +6,27 @@ use crate::{
     theme,
     worker::Snapshot,
 };
-use eframe::egui::{self, Button, ComboBox, Ui};
-use protocol::{Key, KeyAction, SocdMode, keys};
+use eframe::egui::{
+    self, Button, ComboBox, Id, Role, Slider, SliderClamping, Ui, WidgetInfo, vec2,
+};
+use protocol::{DKS_KEYS, Dks, DksPoint, DksStep, Key, KeyAction, SocdMode, keys};
+
+/// What the Advanced panel offers.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Advanced {
+    #[default]
+    Pair,
+    HoldTap,
+    Toggle,
+    Dks,
+}
 
 #[derive(Default)]
 pub struct KeysScreen {
     pub draft: KeysDraft,
     layer: Layer,
     selected: Option<usize>,
+    advanced: Advanced,
 }
 
 fn key(index: usize) -> Key {
@@ -25,7 +38,14 @@ fn key(index: usize) -> Key {
 fn describe(action: KeyAction) -> &'static str {
     match action {
         KeyAction::Unset => "Keyboard default",
+        KeyAction::Socd {
+            mode: SocdMode::Deeper,
+            ..
+        } => "Rapid Shift pair",
         KeyAction::Socd { .. } => "SOCD pair",
+        KeyAction::HoldTap { .. } => "Hold/Tap",
+        KeyAction::Toggle(_) => "Toggle",
+        KeyAction::Dks(_) => "DKS",
         KeyAction::Other(_) => "Built-in function",
         named => named.name().unwrap_or("Unknown key"),
     }
@@ -35,8 +55,14 @@ fn describe(action: KeyAction) -> &'static str {
 fn caption(key: &Key, action: KeyAction) -> String {
     let text = match action {
         KeyAction::Unset => "",
+        KeyAction::Socd {
+            mode: SocdMode::Deeper,
+            ..
+        } => "RS",
         KeyAction::Socd { .. } => "SOCD",
         KeyAction::Other(_) => "Built-in",
+        // Hold/Tap is too wide for a cap.
+        KeyAction::HoldTap { .. } => "Hold",
         action if action == KeyAction::factory(key) => "",
         action => describe(action),
     };
@@ -53,7 +79,65 @@ fn mode_name(mode: SocdMode, first: u8, second: u8) -> String {
         SocdMode::First => format!("{} wins", name(first)),
         SocdMode::Second => format!("{} wins", name(second)),
         SocdMode::Neither => "Neither key".into(),
+        SocdMode::Deeper => "Deeper key wins (Rapid Shift)".into(),
     }
+}
+
+const LEFT_SHIFT: u8 = 0xE1;
+/// 400 ms, as Aula Hub starts with.
+const FIRST_DELAY: u8 = 40;
+const DKS_KEY_WIDTH: f32 = 96.0;
+const PAIR_LABEL_WIDTH: f32 = 128.0;
+
+fn point_name(point: DksPoint) -> &'static str {
+    match point {
+        DksPoint::Press => "Press",
+        DksPoint::Bottom => "Bottom",
+        DksPoint::Release => "Release",
+        DksPoint::Reset => "Reset",
+    }
+}
+
+/// A list of keyboard keys. Returns the one the user chose.
+fn key_choice(
+    ui: &mut Ui,
+    name: &str,
+    current: KeyAction,
+    width: f32,
+    none: bool,
+) -> Option<KeyAction> {
+    let mut wanted = current;
+    let text = |action| match action {
+        KeyAction::Unset => "No key",
+        action => describe(action),
+    };
+    ComboBox::from_id_salt(name)
+        .selected_text(text(current))
+        .width(width)
+        .height(320.0)
+        .truncate()
+        .show_ui(ui, |ui| {
+            let none = none.then_some(KeyAction::Unset);
+            for choice in none
+                .into_iter()
+                .chain(KeyAction::plain_keys().map(KeyAction::Key))
+            {
+                ui.selectable_value(&mut wanted, choice, text(choice));
+            }
+        })
+        .response
+        .widget_info(|| WidgetInfo::labeled(Role::ComboBox, true, name));
+    (wanted != current).then_some(wanted)
+}
+
+/// A slider that leaves odd values alone until the user moves it.
+fn slider(ui: &mut Ui, label: Id, value: &mut f32, range: [f32; 2], step: f64, unit: &str) -> bool {
+    ui.spacing_mut().slider_width = ui.available_width() - 88.0;
+    let slider = Slider::new(value, range[0]..=range[1])
+        .step_by(step)
+        .clamping(SliderClamping::Edits)
+        .suffix(unit);
+    ui.add(slider).labelled_by(label).changed()
 }
 
 impl KeysScreen {
@@ -140,17 +224,24 @@ impl KeysScreen {
             };
             if let Some(Touch::Click(index)) = keyboard_view::show(ui, &look) {
                 self.selected = (self.selected != Some(index)).then_some(index);
+                self.advanced = match self.action(saved, index) {
+                    KeyAction::Socd { .. } => Advanced::Pair,
+                    KeyAction::HoldTap { .. } => Advanced::HoldTap,
+                    KeyAction::Toggle(_) => Advanced::Toggle,
+                    KeyAction::Dks(_) => Advanced::Dks,
+                    _ => self.advanced,
+                };
             }
         });
         ui.add_space(2.0 * theme::GRID);
         theme::deck(
             ui,
             theme::DECK_HEIGHT,
-            &[1.0, 1.0, 1.0],
+            &[0.27, 0.29, 0.44],
             |ui, panel| match panel {
                 0 => self.layer_controls(ui),
                 1 => self.action_controls(ui, saved),
-                _ => self.socd_controls(ui, saved),
+                _ => self.advanced_controls(ui, saved),
             },
         );
     }
@@ -164,7 +255,7 @@ impl KeysScreen {
         theme::note(ui, "Click a key to change what it does.");
         theme::note(
             ui,
-            "Experimental: media keys, and SOCD choices other than the last key.",
+            "Experimental: media keys, and pair choices other than the last or deeper key.",
         );
     }
 
@@ -177,9 +268,22 @@ impl KeysScreen {
         let action = self.action(saved, index);
         let paired = matches!(action, KeyAction::Socd { .. });
         let name = keyboard_view::spoken_name(&key(index));
-        let label = ui.label(format!("{name} acts as")).id;
         let mut wanted = action;
         ui.add_enabled_ui(!action.locked() && !paired, |ui| {
+            let factory = KeyAction::factory(&key(index));
+            let label = ui
+                .horizontal(|ui| {
+                    let label = theme::label_cell(ui, format!("{name} acts as"), 120.0);
+                    if self.layer == Layer::Base
+                        && ui
+                            .add_enabled(action != factory, Button::new("Reset key"))
+                            .clicked()
+                    {
+                        wanted = factory;
+                    }
+                    label
+                })
+                .inner;
             ComboBox::from_id_salt("action")
                 .selected_text(describe(action))
                 .width(ui.available_width())
@@ -191,17 +295,12 @@ impl KeysScreen {
                 })
                 .response
                 .labelled_by(label);
-            let factory = KeyAction::factory(&key(index));
-            if self.layer == Layer::Base
-                && ui
-                    .add_enabled(action != factory, Button::new("Reset key"))
-                    .clicked()
-            {
-                wanted = factory;
-            }
         });
         if wanted != action {
             self.remap(saved, index, wanted);
+        }
+        if let (KeyAction::Dks(number), true) = (wanted, wanted == action) {
+            self.depth_controls(ui, saved, index, number);
         }
         if action.locked() {
             theme::note(
@@ -211,16 +310,225 @@ impl KeysScreen {
         }
     }
 
-    fn socd_controls(&mut self, ui: &mut Ui, saved: &Snapshot) {
-        theme::heading(ui, "SOCD");
+    fn dks(&self, saved: &Snapshot, number: u8) -> Dks {
+        let edited = self.draft.dks().get(&number).copied();
+        edited.unwrap_or(saved.dks[usize::from(number)])
+    }
+
+    /// A record that no key uses, on the keyboard or in the draft.
+    fn free_dks(&self, saved: &Snapshot) -> Option<u8> {
+        let on_base = (0..saved.base.len()).map(|i| self.draft.action(Layer::Base, &saved.base, i));
+        let used: Vec<KeyAction> = on_base
+            .chain(saved.base.iter().copied())
+            .chain(saved.fn_layer.iter().copied())
+            .collect();
+        (0..saved.dks.len() as u8).find(|number| !used.contains(&KeyAction::Dks(*number)))
+    }
+
+    fn depth_controls(&mut self, ui: &mut Ui, saved: &Snapshot, index: usize, number: u8) {
+        let mut dks = self.dks(saved, number);
+        let (press, bottom) = dks.depths();
+        let (min, max) = (*Dks::DEPTH.start(), *Dks::DEPTH.end());
+        let mut row = |name: &str, tenths: u8, from: u8, to: u8| {
+            let mut mm = f32::from(tenths) / 10.0;
+            let range = [from, to].map(|limit| f32::from(limit) / 10.0);
+            ui.horizontal(|ui| {
+                let label = theme::field_label(ui, name);
+                slider(ui, label, &mut mm, range, 0.1, " mm").then(|| (mm * 10.0).round() as u8)
+            })
+            .inner
+        };
+        // The bottom point stays below the press point.
+        let new_press = row("Press at", press, min, bottom.saturating_sub(1).max(min));
+        let new_bottom = row("Bottom at", bottom, (press + 1).min(max), max);
+        if new_press.or(new_bottom).is_some() {
+            dks.set_depths(new_press.unwrap_or(press), new_bottom.unwrap_or(bottom));
+            self.draft.set_dks(saved, index, number, dks);
+        }
+    }
+
+    fn advanced_controls(&mut self, ui: &mut Ui, saved: &Snapshot) {
+        ui.scope(|ui| {
+            ui.spacing_mut().interact_size.y = 24.0;
+            ui.spacing_mut().button_padding.y = 2.0;
+            ui.horizontal(|ui| {
+                theme::heading(ui, "Advanced");
+                for (kind, name) in [
+                    (Advanced::Pair, "Pair"),
+                    (Advanced::HoldTap, "Hold/Tap"),
+                    (Advanced::Toggle, "Toggle"),
+                    (Advanced::Dks, "DKS"),
+                ] {
+                    ui.selectable_value(&mut self.advanced, kind, name);
+                }
+            });
+        });
         let Some(index) = self.selected else {
             theme::note(ui, "No key selected.");
             return;
         };
         if self.layer != Layer::Base {
-            theme::note(ui, "SOCD pairs are set on the Base layer.");
+            theme::note(ui, "Advanced keys are set on the Base layer.");
             return;
         }
+        let action = self.action(saved, index);
+        match (self.advanced, action) {
+            (Advanced::Pair, _) => self.pair_controls(ui, saved, index),
+            (Advanced::HoldTap, KeyAction::HoldTap { hold, tap, delay }) => {
+                self.hold_tap_controls(ui, saved, index, [hold, tap, delay]);
+            }
+            (Advanced::Toggle, KeyAction::Toggle(usage)) => {
+                ui.horizontal(|ui| {
+                    theme::field_label(ui, "Repeats");
+                    let width = ui.available_width();
+                    let current = KeyAction::Key(usage);
+                    if let Some(KeyAction::Key(usage)) =
+                        key_choice(ui, "Key to repeat", current, width, false)
+                    {
+                        self.set(saved, index, KeyAction::Toggle(usage));
+                    }
+                });
+                theme::note(ui, "Press once to start, and again to stop.");
+            }
+            (Advanced::Dks, KeyAction::Dks(number)) => self.dks_controls(ui, saved, index, number),
+            (kind, _) => self.start_controls(ui, saved, index, kind),
+        }
+    }
+
+    /// Turns a normal key into an advanced one that first acts much like before.
+    fn start_controls(&mut self, ui: &mut Ui, saved: &Snapshot, index: usize, kind: Advanced) {
+        let (what, about) = match kind {
+            Advanced::HoldTap => (
+                "Hold/Tap",
+                "One key when you tap it, another when you hold it.",
+            ),
+            Advanced::Toggle => ("Toggle", "Press once to repeat a key, and again to stop."),
+            _ => (
+                "DKS",
+                "Dynamic Key Stroke: up to 4 keys, sent at different depths on the way down and up.",
+            ),
+        };
+        theme::note(ui, about);
+        let Some(usage) = self.pairable(saved, index) else {
+            theme::note(
+                ui,
+                "Only a key that still does what is printed on it can be changed. Use Reset key first.",
+            );
+            return;
+        };
+        let name = keyboard_view::spoken_name(&key(index));
+        if !ui.button(format!("Use {what} on {name}")).clicked() {
+            return;
+        }
+        match kind {
+            Advanced::HoldTap => {
+                let action = KeyAction::HoldTap {
+                    hold: LEFT_SHIFT,
+                    tap: usage,
+                    delay: FIRST_DELAY,
+                };
+                self.set(saved, index, action);
+            }
+            Advanced::Toggle => self.set(saved, index, KeyAction::Toggle(usage)),
+            _ => {
+                if let Some(number) = self.free_dks(saved) {
+                    self.draft.set_dks(saved, index, number, Dks::plain(usage));
+                }
+            }
+        }
+    }
+
+    fn hold_tap_controls(
+        &mut self,
+        ui: &mut Ui,
+        saved: &Snapshot,
+        index: usize,
+        [mut hold, mut tap, mut delay]: [u8; 3],
+    ) {
+        for (label, name, usage) in [
+            ("Hold", "Key when held", &mut hold),
+            ("Tap", "Key when tapped", &mut tap),
+        ] {
+            ui.horizontal(|ui| {
+                theme::field_label(ui, label);
+                let width = ui.available_width();
+                let current = KeyAction::Key(*usage);
+                if let Some(KeyAction::Key(new)) = key_choice(ui, name, current, width, false) {
+                    *usage = new;
+                }
+            });
+        }
+        ui.horizontal(|ui| {
+            let label = theme::field_label(ui, "Hold after");
+            let mut ms = f32::from(delay) * 10.0;
+            if slider(ui, label, &mut ms, [100.0, 1000.0], 10.0, " ms") {
+                delay = (ms / 10.0).round() as u8;
+            }
+        });
+        self.set(saved, index, KeyAction::HoldTap { hold, tap, delay });
+    }
+
+    /// One row for each key, one column for each point of the stroke.
+    fn dks_controls(&mut self, ui: &mut Ui, saved: &Snapshot, index: usize, number: u8) {
+        let before = self.dks(saved, number);
+        let mut dks = before;
+        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.spacing_mut().interact_size.y = 28.0;
+        ui.spacing_mut().button_padding.y = 2.0;
+        let gap = ui.spacing().item_spacing.x;
+        let cell = (ui.available_width() - DKS_KEY_WIDTH) / 4.0 - gap;
+        ui.scope(|ui| {
+            ui.spacing_mut().interact_size.y = 16.0;
+            ui.horizontal(|ui| {
+                ui.add_space(DKS_KEY_WIDTH + gap);
+                for point in DksPoint::ALL {
+                    let (area, _) = ui.allocate_exact_size(vec2(cell, 16.0), egui::Sense::hover());
+                    let text = egui::RichText::new(point_name(point)).small();
+                    ui.put(area, egui::Label::new(text.color(theme::MUTED)));
+                }
+            });
+        });
+        for slot in 0..DKS_KEYS {
+            ui.horizontal(|ui| {
+                let name = format!("DKS key {}", slot + 1);
+                match key_choice(ui, &name, dks.key(slot), DKS_KEY_WIDTH, true) {
+                    Some(KeyAction::Key(usage)) => dks.set_key(slot, Some(usage)),
+                    Some(_) => {
+                        dks.set_key(slot, None);
+                        for point in DksPoint::ALL {
+                            dks.set_step(slot, point, DksStep::Off);
+                        }
+                    }
+                    None => {}
+                }
+                let has_key = dks.key(slot) != KeyAction::Unset;
+                for point in DksPoint::ALL {
+                    let step = dks.step(slot, point);
+                    let (text, next) = match step {
+                        DksStep::Off => ("Off", DksStep::Tap),
+                        // Nothing follows the last point, so it has no hold.
+                        DksStep::Tap if point == DksPoint::Reset => ("Tap", DksStep::Off),
+                        DksStep::Tap => ("Tap", DksStep::Hold),
+                        DksStep::Hold => ("Hold", DksStep::Off),
+                    };
+                    let button = Button::selectable(step != DksStep::Off, text)
+                        .frame_when_inactive(true)
+                        .min_size(vec2(cell, 28.0));
+                    let button = ui.add_enabled(has_key, button);
+                    let spoken = format!("{name}, {}: {text}", point_name(point));
+                    button.widget_info(|| WidgetInfo::labeled(Role::Button, has_key, &spoken));
+                    if button.clicked() {
+                        dks.set_step(slot, point, next);
+                    }
+                }
+            });
+        }
+        if dks != before {
+            self.draft.set_dks(saved, index, number, dks);
+        }
+    }
+
+    fn pair_controls(&mut self, ui: &mut Ui, saved: &Snapshot, index: usize) {
         let action = self.action(saved, index);
         let partner = self.partner(saved, index);
         let paired = matches!(action, KeyAction::Socd { .. });
@@ -231,24 +539,26 @@ impl KeysScreen {
             );
             return;
         }
-        let label = ui.label("SOCD pair with").id;
         let name = |index| keyboard_view::spoken_name(&key(index));
         let mut wanted = partner;
-        ComboBox::from_id_salt("partner")
-            .selected_text(partner.map_or("No pair".into(), name))
-            .width(ui.available_width())
-            .height(320.0)
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut wanted, None, "No pair");
-                for key in keys() {
-                    let free = self.pairable(saved, key.index).is_some();
-                    if key.index != index && (free || partner == Some(key.index)) {
-                        ui.selectable_value(&mut wanted, Some(key.index), name(key.index));
+        ui.horizontal(|ui| {
+            let label = theme::label_cell(ui, "Pair with", PAIR_LABEL_WIDTH);
+            ComboBox::from_id_salt("partner")
+                .selected_text(partner.map_or("No pair".into(), name))
+                .width(ui.available_width())
+                .height(320.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut wanted, None, "No pair");
+                    for key in keys() {
+                        let free = self.pairable(saved, key.index).is_some();
+                        if key.index != index && (free || partner == Some(key.index)) {
+                            ui.selectable_value(&mut wanted, Some(key.index), name(key.index));
+                        }
                     }
-                }
-            })
-            .response
-            .labelled_by(label);
+                })
+                .response
+                .labelled_by(label);
+        });
         let mut mode = SocdMode::Last;
         if let KeyAction::Socd {
             mode: current,
@@ -257,18 +567,20 @@ impl KeysScreen {
         } = action
         {
             mode = current;
-            let label = ui.label("When both are held").id;
-            ComboBox::from_id_salt("mode")
-                .selected_text(mode_name(mode, first, second))
-                .width(ui.available_width())
-                .show_ui(ui, |ui| {
-                    for choice in SocdMode::ALL {
-                        let name = mode_name(choice, first, second);
-                        ui.selectable_value(&mut mode, choice, name);
-                    }
-                })
-                .response
-                .labelled_by(label);
+            ui.horizontal(|ui| {
+                let label = theme::label_cell(ui, "When both are held", PAIR_LABEL_WIDTH);
+                ComboBox::from_id_salt("mode")
+                    .selected_text(mode_name(mode, first, second))
+                    .width(ui.available_width())
+                    .show_ui(ui, |ui| {
+                        for choice in SocdMode::ALL {
+                            let name = mode_name(choice, first, second);
+                            ui.selectable_value(&mut mode, choice, name);
+                        }
+                    })
+                    .response
+                    .labelled_by(label);
+            });
             if mode != current {
                 let changed = KeyAction::Socd {
                     mode,

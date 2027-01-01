@@ -9,8 +9,8 @@ use crate::{
 };
 use device::{Backup, Error, Session, Transport};
 use protocol::{
-    Actuation, DeadZones, DeviceInfo, KeyAction, Lighting, Link, OutOfRange, RECORDS, Rgb, Table,
-    keys, led_color, set_led_color,
+    Actuation, DeadZones, DeviceInfo, Dks, KeyAction, Lighting, Link, OutOfRange, RECORDS, Rgb,
+    Table, keys, led_color, set_led_color,
 };
 use std::{
     io,
@@ -121,6 +121,7 @@ pub struct Snapshot {
     pub dead_zones: DeadZones,
     pub base: Vec<KeyAction>,
     pub fn_layer: Vec<KeyAction>,
+    pub dks: Vec<Dks>,
     /// The last write was not confirmed, so only a restore is allowed.
     pub needs_restore: bool,
 }
@@ -148,6 +149,7 @@ fn snapshot<T: Transport>(session: &mut Session<T>) -> Result<Snapshot, Error> {
     let colors = session.read_table(Table::PerKeyRgb)?;
     let actuation = session.read_table(Table::Actuation)?;
     let game_mode = session.read_table(Table::GameMode)?;
+    let dks = session.read_table(Table::Dks)?;
     Ok(Snapshot {
         link: session.link(),
         info,
@@ -169,6 +171,7 @@ fn snapshot<T: Transport>(session: &mut Session<T>) -> Result<Snapshot, Error> {
         ),
         base: key_actions(session, Table::Keymap)?,
         fn_layer: key_actions(session, Table::FnKeymap)?,
+        dks: dks.as_chunks().0.iter().map(Dks::parse).collect(),
         needs_restore: session.halted(),
     })
 }
@@ -225,6 +228,17 @@ fn apply_triggers<T: Transport>(
 }
 
 fn apply_keys<T: Transport>(session: &mut Session<T>, draft: &KeysDraft) -> Result<(), String> {
+    // First, so that no key ever points to a record that is not there yet.
+    if !draft.dks().is_empty() {
+        let edit = |data: &mut [u8]| {
+            for (number, dks) in draft.dks() {
+                data.as_chunks_mut().0[usize::from(*number)] = dks.to_bytes();
+            }
+        };
+        session
+            .update(Table::Dks, edit)
+            .map_err(|error| error.to_string())?;
+    }
     for (layer, table) in [(Layer::Base, Table::Keymap), (Layer::Fn, Table::FnKeymap)] {
         if draft.on(layer).next().is_none() {
             continue;
@@ -280,7 +294,8 @@ fn restore<T: Transport>(session: &mut Session<T>, backup: &Backup) -> Result<Ve
 
 /// What an automatic switch may write. Never the lighting, because the user wants colors
 /// stored only by a click on Apply.
-const AUTOMATIC: [Table; 4] = [
+const AUTOMATIC: [Table; 5] = [
+    Table::Dks,
     Table::GameMode,
     Table::Keymap,
     Table::FnKeymap,
