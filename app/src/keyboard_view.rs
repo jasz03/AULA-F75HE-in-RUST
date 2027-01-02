@@ -3,7 +3,7 @@
 use crate::theme;
 use eframe::egui::{
     Align2, Color32, CornerRadius, FontId, Pos2, Rect, Role, Sense, Stroke, StrokeKind, Ui, Vec2,
-    WidgetInfo, pos2, vec2,
+    WidgetInfo, epaint::RectShape, pos2, vec2,
 };
 use protocol::{Actuation, KNOB, Key, LAYOUT_SIZE, Rgb, keys};
 
@@ -84,19 +84,42 @@ pub fn show(ui: &mut Ui, look: &Look<'_>) -> Option<Touch> {
     let at = |x: f32, y: f32| -> Pos2 { origin + vec2(x, y) * unit };
 
     let painter = ui.painter().clone();
-    painter.rect_filled(case, CornerRadius::same((unit * 0.28) as u8), theme::CASE);
+    let edge = Stroke::new(1.0, theme::EDGE);
+    let rounding = CornerRadius::same((unit * 0.28) as u8);
+    painter.rect(case, rounding, theme::CASE, edge, StrokeKind::Inside);
     let knob = at(KNOB.0, KNOB.1);
-    painter.circle_filled(knob, KNOB.2 * unit, theme::CAP_EDGE);
-    painter.circle_filled(knob, KNOB.2 * unit * 0.78, theme::CAP);
+    painter.circle_filled(knob, KNOB.2 * unit, theme::CAP);
+    painter.circle(
+        knob,
+        KNOB.2 * unit * 0.76,
+        theme::cap_face(0.5),
+        Stroke::new(1.0, theme::CAP_EDGE),
+    );
+
+    let lit = |key: &Key| {
+        let [r, g, b] = look.colors.map_or([0; 3], |colors| colors[key.index]);
+        (r > 0 || g > 0 || b > 0).then(|| Color32::from_rgb(r, g, b))
+    };
+    // All light lies on the case, under every cap.
+    for key in keys() {
+        if let Some(color) = lit(&key) {
+            let cell = Rect::from_min_size(at(key.x, key.y), vec2(key.width, 1.0) * unit);
+            let glow = RectShape::filled(
+                cell.expand(unit * 0.06),
+                CornerRadius::same((unit * 0.2) as u8),
+                color.gamma_multiply(0.6),
+            );
+            painter.add(glow.with_blur_width(unit * 0.28));
+        }
+    }
 
     for key in keys() {
         let cell = Rect::from_min_size(at(key.x, key.y), vec2(key.width, 1.0) * unit);
         let cap = cell.shrink(unit * 0.07);
         let radius = CornerRadius::same((unit * 0.13) as u8);
-        let color = look.colors.map_or([0; 3], |colors| colors[key.index]);
-        if color != [0; 3] {
-            let [r, g, b] = color;
-            painter.rect_filled(cap.expand(unit * 0.045), radius, Color32::from_rgb(r, g, b));
+        let light = lit(&key);
+        if let Some(color) = light {
+            painter.rect_filled(cap.expand(unit * 0.04), radius, color);
         }
         let sense = if look.touchable {
             Sense::click()
@@ -114,7 +137,8 @@ pub fn show(ui: &mut Ui, look: &Look<'_>) -> Option<Touch> {
         let selected = look.selected.is_some_and(|selected| selected(key.index));
         painter.rect_filled(cap, radius, theme::CAP);
         // The top face sits towards the back; the legend is on the front edge below it.
-        let mut face = cap.shrink2(vec2(unit * 0.09, 0.0));
+        let mut face = cap.shrink2(vec2(unit * 0.07, 0.0));
+        face.min.y += unit * 0.03;
         face.max.y = cap.min.y + unit * 0.53;
         let top = if selected {
             theme::LEGEND
@@ -142,7 +166,10 @@ pub fn show(ui: &mut Ui, look: &Look<'_>) -> Option<Touch> {
             Align2::CENTER_CENTER,
             legend(&key),
             FontId::new(unit * 0.21, theme::legend()),
-            theme::LEGEND,
+            // The light shines through the legend, which has to stay readable.
+            light.map_or(theme::LEGEND, |color| {
+                color.lerp_to_gamma(theme::LEGEND, 0.65)
+            }),
         );
 
         let changed = look.changed.is_some_and(|changed| changed(key.index));

@@ -106,10 +106,9 @@ impl TriggersScreen {
                 0 => self.selection_controls(ui, saved),
                 1 => self.key_controls(ui, saved),
                 _ => {
-                    ui.horizontal(|ui| {
-                        let show = &mut self.show_performance;
-                        ui.selectable_value(show, false, "Dead zones");
-                        ui.selectable_value(show, true, "Performance");
+                    theme::title_row(ui, |ui| {
+                        let choices = [(false, "Dead zones"), (true, "Performance")];
+                        theme::segments(ui, &mut self.show_performance, &choices);
                     });
                     if self.show_performance {
                         self.performance_controls(ui, saved);
@@ -122,7 +121,7 @@ impl TriggersScreen {
     }
 
     fn selection_controls(&mut self, ui: &mut Ui, saved: &Snapshot) {
-        theme::heading(ui, "Selection");
+        theme::title(ui, "Selection", |_| {});
         ui.horizontal(|ui| {
             if ui.button("Select all").clicked() {
                 self.selected = keys().map(|key| key.index).collect();
@@ -173,15 +172,12 @@ impl TriggersScreen {
             .iter()
             .map(|&i| self.draft.key(&saved.actuation, i))
             .collect();
-        ui.scope(|ui| {
-            // No taller than the headings of the other panels.
-            ui.spacing_mut().interact_size.y = 0.0;
-            ui.horizontal(|ui| {
-                theme::heading(ui, "Key travel");
-                if values.windows(2).any(|pair| pair[0] != pair[1]) {
-                    theme::note(ui, "Selected keys differ.");
-                }
-            });
+        theme::title(ui, "Key travel", |ui| {
+            if values.is_empty() {
+                theme::note(ui, "Select a key first.");
+            } else if values.windows(2).any(|pair| pair[0] != pair[1]) {
+                theme::note(ui, "Selected keys differ.");
+            }
         });
         // With nothing selected the controls still show, switched off.
         let first = values.first().copied().unwrap_or(saved.actuation[0]);

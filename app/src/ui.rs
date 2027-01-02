@@ -11,10 +11,11 @@ use crate::{
     worker::{Event, FixedKeys, Request, Snapshot, State},
 };
 use eframe::egui::{
-    self, Align, Button, CentralPanel, FontId, Frame, Layout, Margin, Panel, Rect, RichText, Ui,
-    UiBuilder, ViewportCommand, vec2,
+    self, Align, Button, CentralPanel, Color32, FontId, Frame, Layout, Margin, Panel, Rect,
+    RichText, Sense, Ui, UiBuilder, ViewportCommand, vec2,
 };
-use protocol::{DeviceInfo, Lighting, Link, Table};
+use protocol::{DeviceInfo, KeyAction, Lighting, Link, Performance, Rgb, Table, keys};
+use std::collections::BTreeMap;
 use std::mem;
 use std::sync::{
     PoisonError,
@@ -36,8 +37,8 @@ pub const WRITABLE: [Table; 8] = [
 /// Space kept under the keyboard, the same on each screen so that it never moves.
 const FOOTER: f32 = theme::DECK_HEIGHT + 2.0 * theme::GRID;
 const BAR_HEIGHT: f32 = 56.0;
-/// The panel under the keyboard on the Keyboard screen.
-const FACTS_HEIGHT: f32 = 72.0;
+/// How many of the key colors the Keyboard screen shows.
+const MAIN_COLORS: usize = 6;
 /// Space at the left and right edge of the window.
 const SIDE: i8 = 24;
 
@@ -443,7 +444,12 @@ impl App {
         let text = RichText::new(name)
             .font(FontId::new(16.0, theme::legend()))
             .color(color);
-        let response = ui.add(Button::selectable(open, text).fill(theme::BAR));
+        let mut response = ui.add(Button::selectable(open, text).fill(theme::BAR));
+        if self.summary(screen).flatten().is_some() {
+            let dot = response.rect.right_center() + vec2(-6.0, -6.0);
+            ui.painter().circle_filled(dot, 3.0, theme::CHANGED);
+            response = response.on_hover_text("Has changes that are not applied yet.");
+        }
         if response.clicked() {
             self.screen = screen;
         }
@@ -473,15 +479,11 @@ impl App {
         });
         ui.add_space(2.0 * theme::GRID);
         let Some(snapshot) = snapshot else { return };
-        theme::deck(ui, FACTS_HEIGHT, &[1.0], |ui, _| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0 * theme::GRID;
-                fact(ui, "Effect", effect_name(snapshot.lighting.mode));
-                theme::note(
-                    ui,
-                    "Point at a key to see its actuation point and Rapid Trigger.",
-                );
-            });
+        let shares = [1.0; 3];
+        theme::deck(ui, theme::DECK_HEIGHT, &shares, |ui, panel| match panel {
+            0 => light_facts(ui, snapshot),
+            1 => travel_facts(ui, snapshot),
+            _ => other_facts(ui, snapshot),
         });
     }
 
@@ -516,9 +518,9 @@ impl App {
         }
     }
 
-    /// What an edit screen would change, or `None` on the other screens.
-    fn summary(&self) -> Option<Option<String>> {
-        match self.screen {
+    /// What an edit screen would change, or `None` for the other screens.
+    fn summary(&self, screen: Screen) -> Option<Option<String>> {
+        match screen {
             Screen::Lighting => Some(self.lighting.draft.summary()),
             Screen::Triggers => Some(self.triggers.draft.summary()),
             Screen::Keys => Some(self.keys.draft.summary()),
@@ -526,14 +528,28 @@ impl App {
         }
     }
 
+    /// Fills the bottom bar of a screen without changes to apply.
+    fn hint(&self) -> Option<&'static str> {
+        match self.screen {
+            Screen::Keyboard => {
+                Some("Point at a key to see its actuation point and Rapid Trigger.")
+            }
+            Screen::Animation => {
+                Some("Animations are saved as GIFs on this PC, not on the keyboard.")
+            }
+            Screen::Profiles => Some("Profiles and backups are files on this PC."),
+            Screen::Lighting | Screen::Triggers | Screen::Keys => None,
+        }
+    }
+
     /// Unapplied changes and the last result on the left, Revert and Apply on the right.
     fn bottom_bar(&mut self, ui: &mut Ui, snapshot: Option<&Snapshot>) {
-        let edits = snapshot.zip(self.summary());
+        let edits = snapshot.zip(self.summary(self.screen));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if let Some((snapshot, summary)) = &edits {
                 let ready = summary.is_some() && !self.busy;
                 let allowed = !snapshot.needs_restore && snapshot.info.has_tested_firmware();
-                let apply = theme::primary("Apply to keyboard");
+                let apply = theme::primary("Apply to keyboard", ready && allowed);
                 if ui.add_enabled(ready && allowed, apply).clicked() {
                     self.apply();
                 }
@@ -564,6 +580,8 @@ impl App {
                             theme::LEGEND
                         };
                         ui.label(RichText::new(&notice.text).color(color));
+                    } else if let Some(hint) = self.hint() {
+                        ui.label(RichText::new(hint).color(theme::MUTED));
                     }
                     ui.add_space(theme::GRID);
                 });
@@ -608,6 +626,98 @@ impl App {
                 }
             });
         }
+    }
+}
+
+/// The lighting as it is stored on the keyboard.
+fn light_facts(ui: &mut Ui, saved: &Snapshot) {
+    let light = &saved.lighting;
+    theme::title(ui, "Light", |_| {});
+    theme::fact_row(ui, "Effect", &effect_name(light.mode));
+    theme::fact_row(ui, "Brightness", &format!("{} of 5", light.brightness));
+    theme::fact_row(ui, "Speed", &format!("{} of 5", light.speed));
+    if light.mode != Lighting::CUSTOM {
+        return;
+    }
+    ui.horizontal(|ui| {
+        theme::fact_name(ui, "Main colors");
+        let colors = main_colors(&saved.colors);
+        if colors.is_empty() {
+            ui.label("All keys are dark");
+        }
+        for [red, green, blue] in colors {
+            let (place, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+            let color = Color32::from_rgb(red, green, blue);
+            ui.painter().rect_filled(place, 5, color);
+        }
+    });
+}
+
+/// The colors on most keys, the most used one first.
+fn main_colors(colors: &[Rgb]) -> Vec<Rgb> {
+    let mut counts = BTreeMap::new();
+    for key in keys() {
+        *counts.entry(colors[key.index]).or_insert(0) += 1;
+    }
+    counts.remove(&[0; 3]);
+    let mut colors: Vec<(Rgb, i32)> = counts.into_iter().collect();
+    colors.sort_by_key(|(_, count)| -count);
+    colors.truncate(MAIN_COLORS);
+    colors.into_iter().map(|(color, _)| color).collect()
+}
+
+fn travel_facts(ui: &mut Ui, saved: &Snapshot) {
+    let mm = |hundredths: u16| f32::from(hundredths) / 100.0;
+    let triggers = || keys().map(|key| saved.actuation[key.index].trigger);
+    let (low, high) = (
+        triggers().min().unwrap_or_default(),
+        triggers().max().unwrap_or_default(),
+    );
+    let actuation = if low == high {
+        format!("{:.2} mm", mm(low))
+    } else {
+        format!("{:.2} to {:.2} mm", mm(low), mm(high))
+    };
+    let rapid = keys()
+        .filter(|key| saved.actuation[key.index].rapid_trigger())
+        .count();
+    let zones = saved.dead_zones;
+    theme::title(ui, "Travel", |_| {});
+    theme::fact_row(ui, "Actuation", &actuation);
+    theme::fact_row(ui, "Rapid Trigger", &key_count(rapid));
+    for (name, zone) in [
+        ("Top dead zone", zones.top),
+        ("Bottom dead zone", zones.bottom),
+    ] {
+        theme::fact_row(ui, name, &format!("{:.2} mm", mm(zone.into())));
+    }
+}
+
+fn other_facts(ui: &mut Ui, saved: &Snapshot) {
+    let rate = Performance::RATES.get(usize::from(saved.performance.rate));
+    let stability = if saved.performance.stability {
+        "On"
+    } else {
+        "Off"
+    };
+    let remapped = keys()
+        .filter(|key| {
+            let action = saved.base[key.index];
+            action != KeyAction::Unset && action != KeyAction::factory(key)
+        })
+        .count();
+    theme::title(ui, "Response and keys", |_| {});
+    theme::fact_row(ui, "Polling rate", rate.unwrap_or(&"Unknown"));
+    theme::fact_row(ui, "Stability Mode", stability);
+    theme::fact_row(ui, "Remapped", &key_count(remapped));
+}
+
+fn key_count(count: usize) -> String {
+    match count {
+        0 => "No keys".into(),
+        1 => "1 key".into(),
+        count if count == keys().count() => "All keys".into(),
+        count => format!("{count} keys"),
     }
 }
 
@@ -793,9 +903,7 @@ mod tests {
         Harness,
         kittest::{NodeT, Queryable},
     };
-    use protocol::{
-        DeadZones, KeyAction, Macro, Performance, Request as Frame, SocdMode, Table, led_color,
-    };
+    use protocol::{DeadZones, Macro, Request as Frame, SocdMode, led_color};
     use std::{
         io,
         path::Path,

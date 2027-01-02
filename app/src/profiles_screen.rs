@@ -20,6 +20,8 @@ use std::{
 };
 
 const LONGEST_NAME: usize = 40;
+/// One file in the lists.
+const ROW_HEIGHT: f32 = 28.0;
 /// Columns of the auto profiles.
 const APP_WIDTH: f32 = 116.0;
 const CHOICE_WIDTH: f32 = 128.0;
@@ -186,14 +188,14 @@ impl ProfilesScreen {
     ) -> Option<Request> {
         let mut request = None;
         let height = ui.available_height();
-        theme::deck(ui, height, &[1.0, 1.0], |ui, panel| {
+        theme::deck(ui, height, &[0.44, 0.56], |ui, panel| {
             if panel == 0 {
                 request = self.files(ui, ready);
                 return;
             }
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.show_auto, false, "Details");
-                ui.selectable_value(&mut self.show_auto, true, "Auto profiles");
+            theme::title_row(ui, |ui| {
+                let choices = [(false, "Details"), (true, "Auto profiles")];
+                theme::segments(ui, &mut self.show_auto, &choices);
             });
             if self.show_auto {
                 self.auto_controls(ui);
@@ -201,7 +203,7 @@ impl ProfilesScreen {
                 let apply = self.details(ui, &path, ready && !blocked, writable);
                 request = request.take().or(apply);
             } else {
-                theme::note(
+                theme::empty(
                     ui,
                     "Choose a profile or backup to see what it would change.",
                 );
@@ -212,11 +214,11 @@ impl ProfilesScreen {
 
     fn files(&mut self, ui: &mut Ui, ready: bool) -> Option<Request> {
         let mut request = None;
-        theme::heading(ui, "Save a profile");
+        theme::title(ui, "Save a profile", |_| {});
         ui.horizontal(|ui| {
             let label = theme::field_label(ui, "Name");
-            ui.add(TextEdit::singleline(&mut self.name).desired_width(200.0))
-                .labelled_by(label);
+            let field = TextEdit::singleline(&mut self.name).desired_width(200.0);
+            theme::text_field(ui, field).labelled_by(label);
             let name = self.name.trim().to_owned();
             let ok = ready && name_problem(&name).is_none();
             if ui.add_enabled(ok, Button::new("Save profile")).clicked() {
@@ -242,7 +244,11 @@ impl ProfilesScreen {
             ),
             ("Full backups", &self.backups, backup_label, f32::INFINITY),
         ] {
-            theme::heading(ui, title);
+            theme::title(ui, title, |ui| {
+                if !files.is_empty() {
+                    theme::note(ui, files.len().to_string());
+                }
+            });
             ScrollArea::vertical()
                 .id_salt(title)
                 .max_height(height.min(ui.available_height()))
@@ -251,12 +257,18 @@ impl ProfilesScreen {
                     if files.is_empty() {
                         theme::note(ui, "None yet.");
                     }
-                    for path in files {
-                        let selected = self.selected.as_ref() == Some(path);
-                        if ui.selectable_label(selected, label(path)).clicked() && ready {
-                            chosen = Some(path.clone());
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.spacing_mut().interact_size.y = ROW_HEIGHT;
+                    ui.spacing_mut().button_padding.y = 2.0;
+                    // Rows over the whole width are easy to hit and to follow.
+                    ui.with_layout(Layout::top_down_justified(Align::Min), |ui| {
+                        for path in files {
+                            let selected = self.selected.as_ref() == Some(path);
+                            if ui.selectable_label(selected, label(path)).clicked() && ready {
+                                chosen = Some(path.clone());
+                            }
                         }
-                    }
+                    });
                 });
         }
         if let Some(path) = chosen {
@@ -407,8 +419,8 @@ impl ProfilesScreen {
                         reports a chosen effect color.";
             theme::note(ui, text);
         }
-        let button = theme::primary("Apply to keyboard");
         let enabled = ready && !write.is_empty();
+        let button = theme::primary("Apply to keyboard", enabled);
         ui.with_layout(Layout::bottom_up(Align::Max), |ui| {
             ui.add_enabled(enabled, button).clicked()
         })

@@ -8,7 +8,9 @@ use crate::{
     screen_sync, theme,
     worker::{Request, Snapshot},
 };
-use eframe::egui::{self, Button, Color32, ComboBox, Role, Sense, Slider, Ui, WidgetInfo, vec2};
+use eframe::egui::{
+    self, Button, Color32, ComboBox, Role, Sense, Slider, Stroke, StrokeKind, Ui, WidgetInfo, vec2,
+};
 use protocol::{Lighting, Link, RECORDS, Rgb, keys};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -181,7 +183,7 @@ impl LightingScreen {
 
     /// Effect, brightness and speed.
     fn effect_controls(ui: &mut Ui, lighting: &mut Lighting) {
-        let label = theme::heading(ui, "Effect");
+        let label = theme::title(ui, "Effect", |_| {});
         ComboBox::from_id_salt("effect")
             .selected_text(effect_name(lighting.mode))
             .width(ui.available_width())
@@ -231,11 +233,19 @@ impl LightingScreen {
                     *color = found;
                 }
             }
-            for recent in &self.recent {
+            for slot in 0..RECENT {
+                let size = vec2(28.0, theme::CONTROL_HEIGHT);
+                let Some(recent) = self.recent.get(slot) else {
+                    let (place, _) = ui.allocate_exact_size(size, Sense::hover());
+                    let outline = Stroke::new(1.0, theme::CONTROL_HOVER);
+                    ui.painter()
+                        .rect_stroke(place, 6, outline, StrokeKind::Inside);
+                    continue;
+                };
                 let [red, green, blue] = *recent;
                 let swatch = Button::new("")
                     .fill(Color32::from_rgb(red, green, blue))
-                    .min_size(vec2(28.0, theme::CONTROL_HEIGHT));
+                    .min_size(size);
                 let swatch = ui.add(swatch);
                 swatch.widget_info(|| {
                     let name = format!("Recent color #{red:02X}{green:02X}{blue:02X}");
@@ -281,11 +291,10 @@ impl LightingScreen {
     }
 
     fn color_controls(&mut self, ui: &mut Ui, saved: &Snapshot, mode: u8) {
-        ui.horizontal(|ui| {
-            theme::heading(ui, "Color");
+        theme::title(ui, "Color", |ui| {
             if mode == Lighting::CUSTOM {
-                ui.selectable_value(&mut self.choosing, false, "Paint");
-                ui.selectable_value(&mut self.choosing, true, "Fixed keys");
+                let choices = [(false, "Paint"), (true, "Fixed keys")];
+                theme::segments(ui, &mut self.choosing, &choices);
             }
         });
         if mode == Lighting::CUSTOM && self.choosing {
@@ -325,16 +334,14 @@ impl LightingScreen {
         saved: &Snapshot,
         custom: bool,
     ) -> Option<Result<Request, String>> {
-        ui.horizontal(|ui| {
-            theme::heading(ui, "Live");
-            for (source, name) in [
+        theme::title(ui, "Live", |ui| {
+            let choices = [
                 (Source::Gif, "GIF"),
                 (Source::Ripple, "Dark Ripple"),
                 (Source::Music, "Music"),
                 (Source::Screen, "Screen"),
-            ] {
-                ui.selectable_value(&mut self.source, source, name);
-            }
+            ];
+            theme::segments(ui, &mut self.source, &choices);
         });
         if !custom && !self.playing {
             theme::note(ui, "Live effects need the Custom per-key effect.");

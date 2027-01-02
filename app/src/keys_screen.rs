@@ -28,6 +28,18 @@ enum Advanced {
     Macro,
 }
 
+impl Advanced {
+    fn about(self) -> &'static str {
+        match self {
+            Self::Pair => "Two keys that never count as held together. Select one of them first.",
+            Self::HoldTap => "One key when tapped, another when held. Select a key first.",
+            Self::Toggle => "Press once to repeat a key, again to stop. Select a key first.",
+            Self::Dks => "Up to 4 keys at different depths of one press. Select a key first.",
+            Self::Macro => "A shortcut or a recording on one key. Select a key first.",
+        }
+    }
+}
+
 /// The shortcut that the Macro panel would make.
 #[derive(Clone, Copy)]
 struct Shortcut {
@@ -185,6 +197,8 @@ fn slider(ui: &mut Ui, label: Id, value: &mut f32, range: [f32; 2], step: f64, u
     ui.spacing_mut().slider_width = ui.available_width() - 88.0;
     let slider = Slider::new(value, range[0]..=range[1])
         .step_by(step)
+        // Left alone, egui shows more digits the wider the slider is.
+        .fixed_decimals(usize::from(step < 1.0))
         .clamping(SliderClamping::Edits)
         .suffix(unit);
     ui.add(slider).labelled_by(label).changed()
@@ -387,12 +401,9 @@ impl KeysScreen {
     }
 
     fn layer_controls(&mut self, ui: &mut Ui) {
-        theme::heading(ui, "Layer");
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.layer, Layer::Base, "Base");
-            ui.selectable_value(&mut self.layer, Layer::Fn, "While holding Fn");
-        });
-        theme::note(ui, "Click a key to change what it does.");
+        theme::title(ui, "Layer", |_| {});
+        let layers = [(Layer::Base, "Base"), (Layer::Fn, "While holding Fn")];
+        theme::segments(ui, &mut self.layer, &layers);
         theme::note(
             ui,
             "Experimental: media and browser keys, and pair choices other than the last or deeper key.",
@@ -400,9 +411,9 @@ impl KeysScreen {
     }
 
     fn action_controls(&mut self, ui: &mut Ui, saved: &Snapshot) {
-        theme::heading(ui, "New action");
+        theme::title(ui, "New action", |_| {});
         let Some(index) = self.selected else {
-            theme::note(ui, "No key selected.");
+            theme::empty(ui, "Select a key to change what it does.");
             return;
         };
         let action = self.action(saved, index);
@@ -488,25 +499,18 @@ impl KeysScreen {
     }
 
     fn advanced_controls(&mut self, ui: &mut Ui, saved: &Snapshot) {
-        ui.scope(|ui| {
-            ui.spacing_mut().interact_size.y = 24.0;
-            ui.spacing_mut().button_padding.y = 2.0;
-            ui.spacing_mut().item_spacing.x = 5.0;
-            ui.horizontal(|ui| {
-                theme::heading(ui, "Advanced");
-                for (kind, name) in [
-                    (Advanced::Pair, "Pair"),
-                    (Advanced::HoldTap, "Hold/Tap"),
-                    (Advanced::Toggle, "Toggle"),
-                    (Advanced::Dks, "DKS"),
-                    (Advanced::Macro, "Macro"),
-                ] {
-                    ui.selectable_value(&mut self.advanced, kind, name);
-                }
-            });
+        theme::title(ui, "Advanced", |ui| {
+            let kinds = [
+                (Advanced::Pair, "Pair"),
+                (Advanced::HoldTap, "Hold/Tap"),
+                (Advanced::Toggle, "Toggle"),
+                (Advanced::Dks, "DKS"),
+                (Advanced::Macro, "Macro"),
+            ];
+            theme::segments(ui, &mut self.advanced, &kinds);
         });
         let Some(index) = self.selected else {
-            theme::note(ui, "No key selected.");
+            theme::empty(ui, self.advanced.about());
             return;
         };
         if self.layer != Layer::Base {

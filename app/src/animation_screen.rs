@@ -130,9 +130,9 @@ impl AnimationScreen {
         let problem = saved.map_or(Some("Connect the keyboard to play."), live_problem);
         theme::deck(ui, theme::DECK_HEIGHT, &[0.29, 0.71], |ui, panel| {
             if panel == 0 {
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.show_motion, false, "Color");
-                    ui.selectable_value(&mut self.show_motion, true, "Motion");
+                theme::title_row(ui, |ui| {
+                    let choices = [(false, "Color"), (true, "Motion")];
+                    theme::segments(ui, &mut self.show_motion, &choices);
                 });
                 if self.show_motion {
                     self.motion_controls(ui);
@@ -229,12 +229,10 @@ impl AnimationScreen {
         ui.horizontal(|ui| {
             let label = theme::heading(ui, "Animation");
             let animation = &mut self.editor.animation;
-            ui.add(
-                TextEdit::singleline(&mut animation.name)
-                    .hint_text("Name")
-                    .desired_width(150.0),
-            )
-            .labelled_by(label);
+            let field = TextEdit::singleline(&mut animation.name)
+                .hint_text("Name")
+                .desired_width(150.0);
+            theme::text_field(ui, field).labelled_by(label);
             let name = animation.name.trim().to_owned();
             let problem = name_problem(&name);
             let save = ui.add_enabled(problem.is_none(), Button::new("Save"));
@@ -465,7 +463,7 @@ impl AnimationScreen {
                         request = Some(Request::Stop);
                     }
                 } else if ui
-                    .add_enabled(ready, Button::new("Play on keyboard"))
+                    .add_enabled(ready, theme::primary("Play on keyboard", ready))
                     .clicked()
                 {
                     request = Some(Request::Play(self.editor.animation.to_gif()));
