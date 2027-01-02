@@ -5,11 +5,13 @@ use crate::{
     draft::EffectColor,
     gif_library,
     lighting_screen::color_choice,
+    saved_files::{self, Backups, Change, Day, stem},
     startup, theme,
     worker::Request,
 };
 use eframe::egui::{
-    Align, Button, ComboBox, Layout, Role, ScrollArea, TextEdit, Ui, WidgetInfo, vec2,
+    Align, Button, ComboBox, Layout, Response, RichText, Role, ScrollArea, TextEdit, Ui,
+    WidgetInfo, vec2,
 };
 use protocol::Table;
 use std::{
@@ -39,9 +41,21 @@ pub struct Folders {
 pub struct ProfilesScreen {
     folders: Folders,
     name: String,
-    profiles: Vec<PathBuf>,
-    backups: Vec<PathBuf>,
+    /// With the time each was saved.
+    profiles: Vec<(PathBuf, Option<String>)>,
+    days: Vec<Day>,
+    read: Backups,
+    /// The day whose backups are listed.
+    open_day: Option<String>,
+    /// The right panel is about the open day.
+    day_chosen: bool,
     selected: Option<PathBuf>,
+    /// Files to delete once the user confirms it.
+    deleting: Option<Vec<PathBuf>>,
+    /// What deleting did.
+    said: Option<Result<String, String>>,
+    /// Moves files to the Recycle Bin.
+    pub recycle: fn(&[PathBuf]) -> Result<(), String>,
     /// Tables in the selected file that differ from the keyboard, once known.
     differs: Option<Vec<Table>>,
     pub auto: AutoProfiles,
@@ -58,7 +72,7 @@ pub struct ProfilesScreen {
 fn table_name(table: Table) -> &'static str {
     match table {
         Table::Info => "device info",
-        Table::GameMode => "dead zones and game mode",
+        Table::GameMode => "dead zones and performance",
         Table::Keymap => "base layer keys",
         Table::Lighting => "lighting effect",
         Table::PerKeyRgb => "key colors",
@@ -84,13 +98,6 @@ fn json_files(dir: &Path) -> Vec<PathBuf> {
         .collect();
     files.sort();
     files
-}
-
-fn stem(path: &Path) -> String {
-    path.file_stem()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned()
 }
 
 /// "2027-01-01 15:30:55" for an automatic backup, the file name for anything else.
@@ -139,8 +146,14 @@ impl ProfilesScreen {
             folders,
             name: String::new(),
             profiles: Vec::new(),
-            backups: Vec::new(),
+            days: Vec::new(),
+            read: Backups::default(),
+            open_day: None,
+            day_chosen: false,
             selected: None,
+            deleting: None,
+            said: None,
+            recycle: saved_files::recycle,
             differs: None,
         };
         screen.refresh();
@@ -149,9 +162,15 @@ impl ProfilesScreen {
 
     /// Lists the files again. Call after one was saved.
     pub fn refresh(&mut self) {
-        self.profiles = json_files(&self.folders.profiles);
-        self.backups = json_files(&self.folders.backups);
-        self.backups.reverse();
+        let profiles = json_files(&self.folders.profiles).into_iter();
+        self.profiles = profiles
+            .map(|path| (path.clone(), saved_files::saved_on(&path)))
+            .collect();
+        self.days = self.read.by_day(&json_files(&self.folders.backups));
+        let open = |day: &Day| Some(&day.name) == self.open_day.as_ref();
+        if !self.days.iter().any(open) {
+            self.open_day = self.days.first().map(|day| day.name.clone());
+        }
     }
 
     pub fn saved(&mut self) {
@@ -172,10 +191,16 @@ impl ProfilesScreen {
         self.differs = Some(differs.to_vec());
     }
 
+    #[cfg(test)]
+    pub fn first_day_for_test(&self) -> String {
+        self.days[0].name.clone()
+    }
+
     /// Forgets the comparison, because the keyboard changed.
     pub fn outdated(&mut self) {
         self.selected = None;
         self.differs = None;
+        self.deleting = None;
     }
 
     /// `blocked` turns off only the button that writes to the keyboard.
@@ -202,6 +227,15 @@ impl ProfilesScreen {
             } else if let Some(path) = self.selected.clone() {
                 let apply = self.details(ui, &path, ready && !blocked, writable);
                 request = request.take().or(apply);
+            } else if let Some(day) = self.day() {
+                self.day_details(ui, day);
+            } else if let Some(said) = &self.said {
+                match said {
+                    Ok(text) => theme::empty(ui, text),
+                    Err(text) => {
+                        ui.colored_label(theme::ALERT, text);
+                    }
+                }
             } else {
                 theme::empty(
                     ui,
@@ -235,46 +269,52 @@ impl ProfilesScreen {
         let mut chosen = None;
         // Profiles take up to half of the space, and backups all that is left.
         let half = ui.available_height() / 2.0 - 4.0 * theme::GRID;
-        for (title, files, label, height) in [
-            (
-                "Profiles",
-                &self.profiles,
-                stem as fn(&Path) -> String,
-                half,
-            ),
-            ("Full backups", &self.backups, backup_label, f32::INFINITY),
-        ] {
-            theme::title(ui, title, |ui| {
-                if !files.is_empty() {
-                    theme::note(ui, files.len().to_string());
+        file_list(ui, "Profiles", self.profiles.len(), half, |ui| {
+            for (path, saved) in &self.profiles {
+                let name = stem(path);
+                let about = match saved {
+                    Some(time) => format!("Saved {time}"),
+                    None => String::new(),
+                };
+                let selected = self.selected.as_ref() == Some(path);
+                if file_row(ui, selected, &name, &about, &name).clicked() && ready {
+                    chosen = Some(path.clone());
                 }
-            });
-            ScrollArea::vertical()
-                .id_salt(title)
-                .max_height(height.min(ui.available_height()))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    if files.is_empty() {
-                        theme::note(ui, "None yet.");
+            }
+        });
+        let count = self.days.iter().map(|day| day.files.len()).sum();
+        let mut opened = None;
+        file_list(ui, "Full backups", count, f32::INFINITY, |ui| {
+            for day in &self.days {
+                let open = self.open_day.as_ref() == Some(&day.name);
+                let text = format!("{} {}", if open { "▼" } else { "►" }, day.name);
+                let selected = open && self.selected.is_none() && self.day_chosen;
+                let about = backups(day.files.len());
+                if file_row(ui, selected, &text, &about, &day.name).clicked() {
+                    opened = Some(day.name.clone());
+                }
+                for file in day.files.iter().filter(|_| open) {
+                    let selected = self.selected.as_ref() == Some(&file.path);
+                    let time = format!("      {}", file.time);
+                    let about = about_change(&file.change);
+                    let spoken = format!("{}, {about}", file.time);
+                    if file_row(ui, selected, &time, &about, &spoken).clicked() && ready {
+                        chosen = Some(file.path.clone());
                     }
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.spacing_mut().interact_size.y = ROW_HEIGHT;
-                    ui.spacing_mut().button_padding.y = 2.0;
-                    // Rows over the whole width are easy to hit and to follow.
-                    ui.with_layout(Layout::top_down_justified(Align::Min), |ui| {
-                        for path in files {
-                            let selected = self.selected.as_ref() == Some(path);
-                            if ui.selectable_label(selected, label(path)).clicked() && ready {
-                                chosen = Some(path.clone());
-                            }
-                        }
-                    });
-                });
+                }
+            }
+        });
+        if opened.is_some() || chosen.is_some() {
+            self.outdated();
+            self.said = None;
+            self.show_auto = false;
+            self.day_chosen = opened.is_some();
+        }
+        if opened.is_some() {
+            self.open_day = opened;
         }
         if let Some(path) = chosen {
             self.selected = Some(path.clone());
-            self.differs = None;
-            self.show_auto = false;
             request = Some(Request::Compare(path));
         }
         request
@@ -303,7 +343,7 @@ impl ProfilesScreen {
              effect or colors. Lighting needs USB-C and the Custom per-key effect, and is not \
              stored. Works while this app runs, also with its window closed.",
         );
-        let names: Vec<String> = self.profiles.iter().map(|path| stem(path)).collect();
+        let names: Vec<String> = self.profiles.iter().map(|(path, _)| stem(path)).collect();
         let gifs = &self.folders.gifs;
         ui.horizontal(|ui| {
             theme::label_cell(ui, "All other apps", APP_WIDTH);
@@ -388,15 +428,118 @@ impl ProfilesScreen {
         }
     }
 
+    /// The day that the right panel is about.
+    fn day(&self) -> Option<usize> {
+        let open = |day: &Day| Some(&day.name) == self.open_day.as_ref();
+        self.days.iter().position(open).filter(|_| self.day_chosen)
+    }
+
+    fn day_details(&mut self, ui: &mut Ui, day: usize) {
+        let day = &self.days[day];
+        theme::heading(ui, &day.name);
+        let times: Vec<&str> = day.files.iter().map(|file| file.time.as_str()).collect();
+        if let [last, .., first] = times[..] {
+            ui.label(format!("{}, {first} to {last}.", backups(times.len())));
+        } else {
+            ui.label(format!("{}, {}.", backups(times.len()), times.join("")));
+        }
+        let unchanged = day.unchanged();
+        let all: Vec<PathBuf> = day.files.iter().map(|file| file.path.clone()).collect();
+        if !unchanged.is_empty() {
+            let text = format!(
+                "{} the same as the one before, so deleting those loses nothing.",
+                match unchanged.len() {
+                    1 => "1 is".to_owned(),
+                    count => format!("{count} are"),
+                }
+            );
+            theme::note(ui, text);
+        }
+        self.bottom_row(ui, |ui| {
+            let mut wanted = None;
+            if ui.button("Delete all of this day").clicked() {
+                wanted = Some(all);
+            }
+            let some = !unchanged.is_empty();
+            let button = Button::new("Delete unchanged ones");
+            if ui.add_enabled(some, button).clicked() {
+                wanted = Some(unchanged);
+            }
+            wanted
+        });
+    }
+
+    /// The buttons of a file at the bottom of the panel, or the question before deleting.
+    /// `buttons` returns the files that the user wants to delete.
+    fn bottom_row(&mut self, ui: &mut Ui, buttons: impl FnOnce(&mut Ui) -> Option<Vec<PathBuf>>) {
+        ui.with_layout(Layout::bottom_up(Align::Max), |ui| {
+            let Some(files) = self.deleting.clone() else {
+                let row = ui.with_layout(Layout::right_to_left(Align::Max), buttons);
+                self.deleting = row.inner;
+                return;
+            };
+            ui.with_layout(Layout::right_to_left(Align::Max), |ui| {
+                if ui.button("Move to Recycle Bin").clicked() {
+                    self.delete(&files);
+                }
+                if ui.button("Keep").clicked() {
+                    self.deleting = None;
+                }
+            });
+            ui.label(self.question(&files));
+        });
+    }
+
+    fn question(&self, files: &[PathBuf]) -> String {
+        let profile = |path: &PathBuf| self.profiles.iter().any(|(other, _)| other == path);
+        match files {
+            [one] if profile(one) && self.auto.uses(&stem(one)) => format!(
+                "Delete the profile \"{}\"? Auto profiles use it. They will keep the keyboard \
+                 as it is instead.",
+                stem(one)
+            ),
+            [one] if profile(one) => format!("Delete the profile \"{}\"?", stem(one)),
+            _ => format!("Delete {}?", backups(files.len())),
+        }
+    }
+
+    fn delete(&mut self, files: &[PathBuf]) {
+        let profiles: Vec<String> = files
+            .iter()
+            .filter(|path| self.profiles.iter().any(|(other, _)| other == *path))
+            .map(|path| stem(path))
+            .collect();
+        let mut result = (self.recycle)(files);
+        // Windows may have moved some of them before it failed.
+        for path in files.iter().filter(|path| !path.exists()) {
+            if profiles.contains(&stem(path)) {
+                let saved = self.auto.forget(&stem(path));
+                result = result.and(saved.map_err(|error| error.to_string()));
+            }
+        }
+        let what = match &profiles[..] {
+            [name] => format!("The profile \"{name}\" is"),
+            _ if files.len() == 1 => "1 backup is".into(),
+            _ => format!("{} are", backups(files.len())),
+        };
+        self.said = Some(match result {
+            Ok(()) => Ok(format!("{what} in the Recycle Bin.")),
+            Err(error) => Err(format!("Not everything was deleted: {error}.")),
+        });
+        self.outdated();
+        self.day_chosen = false;
+        self.refresh();
+    }
+
     fn details(
-        &self,
+        &mut self,
         ui: &mut Ui,
         path: &Path,
         ready: bool,
         writable: &[Table],
     ) -> Option<Request> {
         theme::heading(ui, &backup_label(path));
-        let Some(differs) = &self.differs else {
+        let Some(differs) = self.differs.clone() else {
             theme::note(ui, "Comparing with the keyboard.");
             return None;
         };
@@ -421,12 +564,64 @@ impl ProfilesScreen {
         }
         let enabled = ready && !write.is_empty();
         let button = theme::primary("Apply to keyboard", enabled);
-        ui.with_layout(Layout::bottom_up(Align::Max), |ui| {
-            ui.add_enabled(enabled, button).clicked()
-        })
-        .inner
-        .then(|| Request::RestoreFile(path.to_owned()))
+        let mut apply = false;
+        self.bottom_row(ui, |ui| {
+            apply = ui.add_enabled(enabled, button).clicked();
+            let delete = ui.button("Delete").clicked();
+            delete.then(|| vec![path.to_owned()])
+        });
+        apply.then(|| Request::RestoreFile(path.to_owned()))
     }
+}
+
+/// "1 backup", "12 backups".
+fn backups(count: usize) -> String {
+    match count {
+        1 => "1 backup".into(),
+        count => format!("{count} backups"),
+    }
+}
+
+fn about_change(change: &Change) -> String {
+    match change {
+        Change::First => "First backup".into(),
+        Change::Same => "No changes".into(),
+        Change::Tables(tables) => format!("Changed: {}", list(tables.iter().copied())),
+        Change::Unreadable => "Cannot be read".into(),
+    }
+}
+
+fn file_list(ui: &mut Ui, title: &str, count: usize, height: f32, rows: impl FnOnce(&mut Ui)) {
+    theme::title(ui, title, |ui| {
+        if count > 0 {
+            theme::note(ui, count.to_string());
+        }
+    });
+    ScrollArea::vertical()
+        .id_salt(title)
+        .max_height(height.min(ui.available_height()))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if count == 0 {
+                theme::note(ui, "None yet.");
+            }
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.spacing_mut().interact_size.y = ROW_HEIGHT;
+            // Between the name of a file and what is said about it.
+            ui.spacing_mut().icon_spacing = 12.0;
+            ui.spacing_mut().button_padding.y = 2.0;
+            // Rows over the whole width are easy to hit and to follow.
+            ui.with_layout(Layout::top_down_justified(Align::Min), rows);
+        });
+}
+
+/// A row with a quieter text after its name.
+fn file_row(ui: &mut Ui, selected: bool, name: &str, about: &str, spoken: &str) -> Response {
+    let quiet = if selected { theme::CASE } else { theme::MUTED };
+    let about = RichText::new(about).small().color(quiet);
+    let row = ui.add(Button::selectable(selected, (name, about)).truncate());
+    row.widget_info(|| WidgetInfo::selected(Role::Button, true, selected, spoken));
+    row
 }
 
 /// Keeps a list as wide as its column, however long the name in it is.

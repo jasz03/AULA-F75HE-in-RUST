@@ -16,6 +16,7 @@ mod music;
 mod profiles_screen;
 mod recorder;
 mod ripple;
+mod saved_files;
 mod screen_sync;
 mod sound;
 mod startup;

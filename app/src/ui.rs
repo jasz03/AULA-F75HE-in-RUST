@@ -1018,7 +1018,14 @@ mod tests {
             .with_size([1120.0, 760.0])
             .build_eframe(|cc| {
                 theme::apply(&cc.egui_ctx);
-                App::new(request_tx, event_rx, app_rx, icon, fixed, folders)
+                let mut app = App::new(request_tx, event_rx, app_rx, icon, fixed, folders);
+                app.profiles.recycle = |files| {
+                    let mut removed = files.iter().map(std::fs::remove_file);
+                    removed
+                        .try_for_each(|result| result)
+                        .map_err(|error| error.to_string())
+                };
+                app
             });
         Window {
             harness,
@@ -1378,6 +1385,12 @@ mod tests {
             check(&mut window);
             let profiles = &mut window.harness.state_mut().profiles;
             profiles.select_for_test("a profile with a name of forty letters..", &Table::ALL);
+            check(&mut window);
+            window.click("Delete");
+            check(&mut window);
+            window.click("Keep");
+            let day = window.harness.state().profiles.first_day_for_test();
+            window.click(&day);
             check(&mut window);
         }
     }
@@ -2205,6 +2218,92 @@ mod tests {
         let auto = &mut window.harness.state_mut().profiles.auto;
         auto.change(rules).unwrap();
         window
+    }
+
+    #[test]
+    fn deleting_a_profile_asks_first_and_takes_it_out_of_the_rules() {
+        let mut window = window_with_rules(Link::Dongle);
+        let file = window.backups.path().join("profiles/Game.json");
+        window.click("Details");
+        window.click("Game");
+        window.wait_for("Would change:");
+        window.click("Delete");
+        window.wait_for("Delete the profile \"Game\"? Auto profiles use it.");
+        window.click("Keep");
+        assert!(file.exists());
+        window.click("Delete");
+        window.click("Move to Recycle Bin");
+        window.wait_for("The profile \"Game\" is in the Recycle Bin.");
+        assert!(!file.exists());
+        assert!(window.harness.query_by_label("Game").is_none());
+        let rules = &window.harness.state().profiles.auto.rules;
+        assert!(rules.on);
+        assert_eq!(rules.others.as_deref(), Some("Typing"));
+        assert_eq!(rules.apps[0].profile, None);
+        assert!(window.write_opcodes().is_empty());
+    }
+
+    #[test]
+    fn a_profile_that_cannot_be_deleted_stays_in_the_list_and_the_rules() {
+        let mut window = window_with_rules(Link::Dongle);
+        window.harness.state_mut().profiles.recycle = |_| Err("in use".into());
+        window.click("Details");
+        window.click("Game");
+        window.wait_for("Would change:");
+        window.click("Delete");
+        window.click("Move to Recycle Bin");
+        window.wait_for("Not everything was deleted: in use.");
+        window.harness.get_by_label("Game");
+        let rules = &window.harness.state().profiles.auto.rules;
+        assert_eq!(rules.apps[0].profile.as_deref(), Some("Game"));
+    }
+
+    #[test]
+    fn backups_are_listed_by_day_and_unchanged_ones_are_deleted_together() {
+        let mut window = Window::lighting(|_| {});
+        let folder = window.backups.path().to_owned();
+        let real = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../protocol/tests/fixtures/full-backup.json");
+        for name in ["20200101-100000", "20200101-110000", "20200102-120000"] {
+            let to = folder.join(format!("f75he-backup-{name}-000.json"));
+            std::fs::copy(&real, to).unwrap();
+        }
+        let left = || {
+            let files = std::fs::read_dir(&folder).unwrap().flatten();
+            let names = files.map(|file| file.file_name().to_string_lossy().into_owned());
+            let mut names: Vec<_> = names.filter(|name| name.contains("-2020")).collect();
+            names.sort();
+            names
+        };
+        window.harness.state_mut().profiles.refresh();
+        window.click("Profiles");
+        window.click("Thursday 2 January 2020");
+        window.harness.get_by_label("12:00:00, No changes");
+        assert!(
+            window
+                .harness
+                .query_by_label_contains("10:00:00,")
+                .is_none()
+        );
+        window.click("Wednesday 1 January 2020");
+        window.harness.get_by_label("10:00:00, First backup");
+        window
+            .harness
+            .get_by_label("2 backups, 10:00:00 to 11:00:00.");
+        window.click("Delete unchanged ones");
+        window.wait_for("Delete 1 backup?");
+        window.click("Move to Recycle Bin");
+        window.wait_for("1 backup is in the Recycle Bin.");
+        let kept = [
+            "f75he-backup-20200101-100000-000.json",
+            "f75he-backup-20200102-120000-000.json",
+        ];
+        assert_eq!(left(), kept);
+        window.click("Wednesday 1 January 2020");
+        window.click("Delete all of this day");
+        window.click("Move to Recycle Bin");
+        window.wait_for("1 backup is in the Recycle Bin.");
+        assert_eq!(left(), kept[1..]);
     }
 
     #[test]

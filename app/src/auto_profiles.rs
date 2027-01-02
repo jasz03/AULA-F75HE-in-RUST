@@ -183,6 +183,28 @@ impl AutoProfiles {
         fs::write(self.folder.join(FILE), self.rules.to_text())
     }
 
+    /// Whether the rules switch to this profile.
+    pub fn uses(&self, profile: &str) -> bool {
+        let rules = self.rules.apps.iter().map(|rule| &rule.profile);
+        rules
+            .chain([&self.rules.others])
+            .any(|name| name.as_deref() == Some(profile))
+    }
+
+    /// Takes a deleted profile out of the rules, so that no switch can look for it.
+    pub fn forget(&mut self, profile: &str) -> io::Result<()> {
+        if !self.uses(profile) {
+            return Ok(());
+        }
+        self.waiting.take_if(|name| name == profile);
+        let mut rules = self.rules.clone();
+        rules.others.take_if(|name| name == profile);
+        for rule in &mut rules.apps {
+            rule.profile.take_if(|name| name == profile);
+        }
+        self.change(rules)
+    }
+
     pub fn has_rule(&self, app: &str) -> bool {
         self.rules.find(app).is_some()
     }
