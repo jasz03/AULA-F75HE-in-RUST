@@ -140,6 +140,24 @@ pub fn segments<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, choices: &[(T, 
     });
 }
 
+/// A window over the screen that has to be closed first. Nothing behind it is dimmed,
+/// because the app uses no transparency.
+pub fn dialog<R>(
+    ctx: &egui::Context,
+    name: &str,
+    contents: impl FnOnce(&mut Ui) -> R,
+) -> egui::ModalResponse<R> {
+    let frame = Frame::new()
+        .fill(PANEL)
+        .stroke(Stroke::new(1.0, CAP_EDGE))
+        .corner_radius(10)
+        .inner_margin(2.0 * GRID);
+    egui::Modal::new(Id::unique(name))
+        .backdrop_color(Color32::TRANSPARENT)
+        .frame(frame)
+        .show(ctx, contents)
+}
+
 /// Says in the middle of a panel why it has nothing to show.
 pub fn empty(ui: &mut Ui, text: &str) {
     let layout = Layout::centered_and_justified(egui::Direction::TopDown);

@@ -10,8 +10,8 @@ use crate::{
     worker::Request,
 };
 use eframe::egui::{
-    Align, Button, ComboBox, Layout, Response, RichText, Role, ScrollArea, TextEdit, Ui,
-    WidgetInfo, vec2,
+    Align, Atom, Button, ComboBox, Layout, Response, RichText, Role, ScrollArea, TextEdit, Ui,
+    UiBuilder, WidgetInfo, vec2,
 };
 use protocol::Table;
 use std::{
@@ -23,7 +23,12 @@ use std::{
 
 const LONGEST_NAME: usize = 40;
 /// One file in the lists.
-const ROW_HEIGHT: f32 = 28.0;
+const ROW_HEIGHT: f32 = 32.0;
+/// Saving a profile, under the list.
+const SAVE_HEIGHT: f32 = 88.0;
+/// Most space the window with the backups takes.
+const BACKUPS_WIDTH: f32 = 840.0;
+const BACKUPS_HEIGHT: f32 = 560.0;
 /// Columns of the auto profiles.
 const APP_WIDTH: f32 = 116.0;
 const CHOICE_WIDTH: f32 = 128.0;
@@ -47,8 +52,8 @@ pub struct ProfilesScreen {
     read: Backups,
     /// The day whose backups are listed.
     open_day: Option<String>,
-    /// The right panel is about the open day.
-    day_chosen: bool,
+    /// The window with the backups is open.
+    show_backups: bool,
     selected: Option<PathBuf>,
     /// Files to delete once the user confirms it.
     deleting: Option<Vec<PathBuf>>,
@@ -149,7 +154,7 @@ impl ProfilesScreen {
             days: Vec::new(),
             read: Backups::default(),
             open_day: None,
-            day_chosen: false,
+            show_backups: false,
             selected: None,
             deleting: None,
             said: None,
@@ -191,11 +196,6 @@ impl ProfilesScreen {
         self.differs = Some(differs.to_vec());
     }
 
-    #[cfg(test)]
-    pub fn first_day_for_test(&self) -> String {
-        self.days[0].name.clone()
-    }
-
     /// Forgets the comparison, because the keyboard changed.
     pub fn outdated(&mut self) {
         self.selected = None;
@@ -213,6 +213,10 @@ impl ProfilesScreen {
     ) -> Option<Request> {
         let mut request = None;
         let height = ui.available_height();
+        // Without the panels behind it, whose cut off texts would only distract.
+        if self.show_backups {
+            return self.backup_window(ui, height, ready, blocked, writable);
+        }
         theme::deck(ui, height, &[0.44, 0.56], |ui, panel| {
             if panel == 0 {
                 request = self.files(ui, ready);
@@ -227,97 +231,189 @@ impl ProfilesScreen {
             } else if let Some(path) = self.selected.clone() {
                 let apply = self.details(ui, &path, ready && !blocked, writable);
                 request = request.take().or(apply);
-            } else if let Some(day) = self.day() {
-                self.day_details(ui, day);
             } else if let Some(said) = &self.said {
-                match said {
-                    Ok(text) => theme::empty(ui, text),
-                    Err(text) => {
-                        ui.colored_label(theme::ALERT, text);
-                    }
-                }
+                show_said(ui, said);
             } else {
-                theme::empty(
-                    ui,
-                    "Choose a profile or backup to see what it would change.",
-                );
+                theme::empty(ui, "Choose a profile to see what it would change.");
             }
         });
+        // Just opened: egui measures it in this frame and shows it in the next.
+        if self.show_backups {
+            self.backup_window(ui, height, ready, blocked, writable);
+        }
         request
     }
 
+    /// The saved profiles, and saving a new one under them.
     fn files(&mut self, ui: &mut Ui, ready: bool) -> Option<Request> {
-        let mut request = None;
-        theme::title(ui, "Save a profile", |_| {});
-        ui.horizontal(|ui| {
-            let label = theme::field_label(ui, "Name");
-            let field = TextEdit::singleline(&mut self.name).desired_width(200.0);
-            theme::text_field(ui, field).labelled_by(label);
-            let name = self.name.trim().to_owned();
-            let ok = ready && name_problem(&name).is_none();
-            if ui.add_enabled(ok, Button::new("Save profile")).clicked() {
-                request = Some(Request::SaveProfile(name));
+        let mut chosen = None;
+        theme::title_row(ui, |ui| {
+            theme::heading(ui, "Profiles");
+            if !self.profiles.is_empty() {
+                theme::note(ui, self.profiles.len().to_string());
             }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let button = ui.button("Full backups");
+                let about = "Copies of everything on the keyboard, made before each change.";
+                if button.on_hover_text(about).clicked() {
+                    self.outdated();
+                    self.said = None;
+                    self.open_day = self.days.first().map(|day| day.name.clone());
+                    self.show_backups = true;
+                }
+            });
+        });
+        let size = vec2(ui.available_width(), ui.available_height() - SAVE_HEIGHT);
+        let top = Layout::top_down(Align::Min);
+        ui.allocate_ui_with_layout(size, top, |ui| {
+            ui.set_min_size(size);
+            if self.profiles.is_empty() {
+                theme::empty(ui, "No profiles yet. Save the first one below.");
+            }
+            file_list(ui, "profiles", |ui| {
+                for (path, saved) in &self.profiles {
+                    let name = stem(path);
+                    let saved = saved.as_deref().unwrap_or_default();
+                    let selected = self.selected.as_ref() == Some(path);
+                    if file_row(ui, selected, &name, saved, &name).clicked() && ready {
+                        chosen = Some(path.clone());
+                    }
+                }
+            });
+        });
+        let request = self.save_controls(ui, ready);
+        match chosen {
+            Some(path) => Some(self.choose(path)),
+            None => request,
+        }
+    }
+
+    fn save_controls(&mut self, ui: &mut Ui, ready: bool) -> Option<Request> {
+        let mut request = None;
+        ui.separator();
+        ui.horizontal(|ui| {
+            let label = ui.label("Name").id;
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let name = self.name.trim().to_owned();
+                let ok = ready && name_problem(&name).is_none();
+                if ui.add_enabled(ok, Button::new("Save profile")).clicked() {
+                    request = Some(Request::SaveProfile(name));
+                }
+                let width = ui.available_width();
+                let field = TextEdit::singleline(&mut self.name).desired_width(width);
+                theme::text_field(ui, field).labelled_by(label);
+            });
         });
         let text = match name_problem(self.name.trim()) {
             Some(problem) if !self.name.is_empty() => problem,
             _ => "Saves the keyboard's lighting, triggers and keys, without unapplied edits.",
         };
         theme::note(ui, text);
-        ui.add_space(theme::GRID);
+        request
+    }
 
-        let mut chosen = None;
-        // Profiles take up to half of the space, and backups all that is left.
-        let half = ui.available_height() / 2.0 - 4.0 * theme::GRID;
-        file_list(ui, "Profiles", self.profiles.len(), half, |ui| {
-            for (path, saved) in &self.profiles {
-                let name = stem(path);
-                let about = match saved {
-                    Some(time) => format!("Saved {time}"),
-                    None => String::new(),
-                };
-                let selected = self.selected.as_ref() == Some(path);
-                if file_row(ui, selected, &name, &about, &name).clicked() && ready {
-                    chosen = Some(path.clone());
+    /// Shows what a file would change.
+    fn choose(&mut self, path: PathBuf) -> Request {
+        self.outdated();
+        self.said = None;
+        self.show_auto = false;
+        self.selected = Some(path.clone());
+        Request::Compare(path)
+    }
+
+    /// The backups, in a window over the screen.
+    fn backup_window(
+        &mut self,
+        ui: &mut Ui,
+        height: f32,
+        ready: bool,
+        blocked: bool,
+        writable: &[Table],
+    ) -> Option<Request> {
+        let mut request = None;
+        let mut close = false;
+        let size = vec2(
+            BACKUPS_WIDTH,
+            height.min(BACKUPS_HEIGHT) - 4.0 * theme::GRID,
+        );
+        let shown = theme::dialog(ui.ctx(), "backups", |ui| {
+            ui.set_min_size(size);
+            ui.set_max_size(size);
+            theme::title_row(ui, |ui| {
+                theme::heading(ui, "Full backups");
+                let count: usize = self.days.iter().map(|day| day.files.len()).sum();
+                theme::note(ui, count.to_string());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    close = ui.button("Close").clicked();
+                });
+            });
+            let Some(day) = self.day() else {
+                theme::empty(
+                    ui,
+                    "No backups yet. The app makes one before it first changes the keyboard.",
+                );
+                return;
+            };
+            let area = ui.available_rect_before_wrap();
+            let (left, right) = area.split_left_right_at_x(area.left() + 0.48 * area.width());
+            let gap = 2.0 * theme::GRID;
+            let left = UiBuilder::new().max_rect(left);
+            let chosen = ui.scope_builder(left, |ui| self.day_list(ui, day)).inner;
+            let right = UiBuilder::new().max_rect(right.with_min_x(right.left() + gap));
+            ui.scope_builder(right, |ui| {
+                if let Some(path) = self.selected.clone() {
+                    request = self.details(ui, &path, ready && !blocked, writable);
+                } else {
+                    self.day_details(ui, day);
                 }
+            });
+            if let Some(path) = chosen.filter(|_| ready) {
+                request = Some(self.choose(path));
             }
         });
-        let count = self.days.iter().map(|day| day.files.len()).sum();
-        let mut opened = None;
-        file_list(ui, "Full backups", count, f32::INFINITY, |ui| {
-            for day in &self.days {
-                let open = self.open_day.as_ref() == Some(&day.name);
-                let text = format!("{} {}", if open { "▼" } else { "►" }, day.name);
-                let selected = open && self.selected.is_none() && self.day_chosen;
-                let about = backups(day.files.len());
-                if file_row(ui, selected, &text, &about, &day.name).clicked() {
-                    opened = Some(day.name.clone());
-                }
-                for file in day.files.iter().filter(|_| open) {
-                    let selected = self.selected.as_ref() == Some(&file.path);
-                    let time = format!("      {}", file.time);
-                    let about = about_change(&file.change);
-                    let spoken = format!("{}, {about}", file.time);
-                    if file_row(ui, selected, &time, &about, &spoken).clicked() && ready {
-                        chosen = Some(file.path.clone());
-                    }
-                }
-            }
-        });
-        if opened.is_some() || chosen.is_some() {
+        // The result of writing shows in the bar under the window.
+        let wrote = matches!(request, Some(Request::RestoreFile(_)));
+        if close || wrote || shown.should_close() {
+            self.show_backups = false;
             self.outdated();
             self.said = None;
-            self.show_auto = false;
-            self.day_chosen = opened.is_some();
-        }
-        if opened.is_some() {
-            self.open_day = opened;
-        }
-        if let Some(path) = chosen {
-            self.selected = Some(path.clone());
-            request = Some(Request::Compare(path));
         }
         request
+    }
+
+    /// Chooses a day, then lists its backups. Returns the one the user clicked.
+    fn day_list(&mut self, ui: &mut Ui, day: usize) -> Option<PathBuf> {
+        let mut wanted = day;
+        let text = |day: &Day| format!("{} ({})", day.name, day.files.len());
+        ComboBox::from_id_salt("day")
+            .selected_text(text(&self.days[day]))
+            .width(ui.available_width())
+            .truncate()
+            .show_ui(ui, |ui| {
+                for (number, day) in self.days.iter().enumerate() {
+                    ui.selectable_value(&mut wanted, number, text(day));
+                }
+            })
+            .response
+            .widget_info(|| WidgetInfo::labeled(Role::ComboBox, true, "Day"));
+        let mut chosen = None;
+        file_list(ui, "backups", |ui| {
+            for file in &self.days[day].files {
+                let selected = self.selected.as_ref() == Some(&file.path);
+                let about = about_change(&file.change);
+                let spoken = format!("{}, {about}", file.time);
+                if file_row(ui, selected, &file.time, &about, &spoken).clicked() {
+                    chosen = Some(file.path.clone());
+                }
+            }
+        });
+        if wanted != day {
+            self.open_day = Some(self.days[wanted].name.clone());
+            self.outdated();
+            self.said = None;
+            return None;
+        }
+        chosen
     }
 
     fn auto_controls(&mut self, ui: &mut Ui) {
@@ -428,10 +524,10 @@ impl ProfilesScreen {
         }
     }
 
-    /// The day that the right panel is about.
+    /// The day whose backups are listed.
     fn day(&self) -> Option<usize> {
         let open = |day: &Day| Some(&day.name) == self.open_day.as_ref();
-        self.days.iter().position(open).filter(|_| self.day_chosen)
+        self.days.iter().position(open)
     }
 
     fn day_details(&mut self, ui: &mut Ui, day: usize) {
@@ -454,6 +550,9 @@ impl ProfilesScreen {
                 }
             );
             theme::note(ui, text);
+        }
+        if let Some(said) = &self.said {
+            show_said(ui, said);
         }
         self.bottom_row(ui, |ui| {
             let mut wanted = None;
@@ -527,7 +626,6 @@ impl ProfilesScreen {
             Err(error) => Err(format!("Not everything was deleted: {error}.")),
         });
         self.outdated();
-        self.day_chosen = false;
         self.refresh();
     }
 
@@ -591,37 +689,34 @@ fn about_change(change: &Change) -> String {
     }
 }
 
-fn file_list(ui: &mut Ui, title: &str, count: usize, height: f32, rows: impl FnOnce(&mut Ui)) {
-    theme::title(ui, title, |ui| {
-        if count > 0 {
-            theme::note(ui, count.to_string());
-        }
+/// Rows over the whole width, which are easy to hit and to follow.
+fn file_list(ui: &mut Ui, name: &str, rows: impl FnOnce(&mut Ui)) {
+    ScrollArea::vertical().id_salt(name).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.spacing_mut().interact_size.y = ROW_HEIGHT;
+        ui.spacing_mut().icon_spacing = 12.0;
+        ui.spacing_mut().button_padding.y = 2.0;
+        ui.with_layout(Layout::top_down_justified(Align::Min), rows);
     });
-    ScrollArea::vertical()
-        .id_salt(title)
-        .max_height(height.min(ui.available_height()))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            if count == 0 {
-                theme::note(ui, "None yet.");
-            }
-            ui.spacing_mut().item_spacing.y = 2.0;
-            ui.spacing_mut().interact_size.y = ROW_HEIGHT;
-            // Between the name of a file and what is said about it.
-            ui.spacing_mut().icon_spacing = 12.0;
-            ui.spacing_mut().button_padding.y = 2.0;
-            // Rows over the whole width are easy to hit and to follow.
-            ui.with_layout(Layout::top_down_justified(Align::Min), rows);
-        });
 }
 
-/// A row with a quieter text after its name.
+/// A row with a quieter text at its right end.
 fn file_row(ui: &mut Ui, selected: bool, name: &str, about: &str, spoken: &str) -> Response {
     let quiet = if selected { theme::CASE } else { theme::MUTED };
     let about = RichText::new(about).small().color(quiet);
-    let row = ui.add(Button::selectable(selected, (name, about)).truncate());
+    let row = ui.add(Button::selectable(selected, (name, Atom::grow(), about)).truncate());
     row.widget_info(|| WidgetInfo::selected(Role::Button, true, selected, spoken));
     row
+}
+
+fn show_said(ui: &mut Ui, said: &Result<String, String>) {
+    match said {
+        Ok(text) => theme::note(ui, text),
+        Err(text) => {
+            ui.colored_label(theme::ALERT, text);
+        }
+    }
 }
 
 /// Keeps a list as wide as its column, however long the name in it is.

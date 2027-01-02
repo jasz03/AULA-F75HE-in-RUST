@@ -1080,6 +1080,13 @@ mod tests {
             mock.sent.iter().filter(|frame| frame[1] == opcode).count()
         }
 
+        fn choose_day(&mut self, day: &str) {
+            let role = egui::Role::ComboBox;
+            self.harness.get_by_role_and_label(role, "Day").click();
+            self.harness.run_steps(3);
+            self.click(day);
+        }
+
         fn write_opcodes(&self) -> Vec<u8> {
             self.keyboard.0.lock().unwrap().write_opcodes()
         }
@@ -1208,7 +1215,10 @@ mod tests {
 
     /// Nothing may leave the window or cover something else.
     fn assert_tidy(window: &Window, size: egui::Vec2) {
-        let places = places(window);
+        assert_places_tidy(&places(window), size);
+    }
+
+    fn assert_places_tidy(places: &[(String, Rect)], size: egui::Vec2) {
         let inside = Rect::from_min_size(egui::Pos2::ZERO, size).expand(0.5);
         for (index, (name, rect)) in places.iter().enumerate() {
             assert!(inside.contains_rect(*rect), "{name} {rect} leaves {size}");
@@ -1389,9 +1399,38 @@ mod tests {
             window.click("Delete");
             check(&mut window);
             window.click("Keep");
-            let day = window.harness.state().profiles.first_day_for_test();
-            window.click(&day);
+            let long = "n".repeat(40);
+            let folder = window.backups.path().join("profiles");
+            std::fs::create_dir_all(&folder).unwrap();
+            let text = "{\"created\": \"2027-09-30T23:59:59+00:00\"}";
+            std::fs::write(folder.join(format!("{long}.json")), text).unwrap();
+            window.harness.state_mut().profiles.refresh();
             check(&mut window);
+
+            // Opening the backups ends the choice of a profile behind them.
+            window.click("Full backups");
+            window.click("Close");
+            for size in SIZES {
+                window.harness.set_size(size);
+                window.harness.run_steps(4);
+                let behind = places(&window);
+                window.click("Full backups");
+                let check = |window: &mut Window| {
+                    window.harness.run_steps(4);
+                    let mut shown = places(window);
+                    for place in &behind {
+                        if let Some(at) = shown.iter().position(|other| other == place) {
+                            shown.remove(at);
+                        }
+                    }
+                    assert!(shown.len() > 5, "the window shows");
+                    assert_places_tidy(&shown, size);
+                };
+                check(&mut window);
+                window.click("Delete all of this day");
+                check(&mut window);
+                window.click("Close");
+            }
         }
     }
 
@@ -2277,7 +2316,9 @@ mod tests {
         };
         window.harness.state_mut().profiles.refresh();
         window.click("Profiles");
-        window.click("Thursday 2 January 2020");
+        assert!(window.harness.query_by_label_contains(":00:00,").is_none());
+        window.click("Full backups");
+        window.choose_day("Thursday 2 January 2020 (1)");
         window.harness.get_by_label("12:00:00, No changes");
         assert!(
             window
@@ -2285,7 +2326,7 @@ mod tests {
                 .query_by_label_contains("10:00:00,")
                 .is_none()
         );
-        window.click("Wednesday 1 January 2020");
+        window.choose_day("Wednesday 1 January 2020 (2)");
         window.harness.get_by_label("10:00:00, First backup");
         window
             .harness
@@ -2299,11 +2340,14 @@ mod tests {
             "f75he-backup-20200102-120000-000.json",
         ];
         assert_eq!(left(), kept);
-        window.click("Wednesday 1 January 2020");
-        window.click("Delete all of this day");
+        window.click("10:00:00, First backup");
+        window.wait_for("The keyboard already matches it.");
+        window.click("Delete");
         window.click("Move to Recycle Bin");
         window.wait_for("1 backup is in the Recycle Bin.");
         assert_eq!(left(), kept[1..]);
+        window.click("Close");
+        assert!(window.harness.query_by_label("Day").is_none());
     }
 
     #[test]
