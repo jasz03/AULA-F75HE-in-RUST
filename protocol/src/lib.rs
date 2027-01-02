@@ -9,6 +9,7 @@ mod dks;
 mod frame;
 mod keymap;
 mod layout;
+mod macros;
 mod records;
 mod table;
 
@@ -19,8 +20,10 @@ pub use frame::{
 };
 pub use keymap::{KeyAction, SocdMode};
 pub use layout::{KNOB, Key, LAYOUT_SIZE, keys};
+pub use macros::{MACRO_SPACE, Macro, MacroStep};
 pub use records::{
-    Actuation, DeadZones, DeviceInfo, Lighting, OutOfRange, Rgb, led_color, set_led_color,
+    Actuation, DeadZones, DeviceInfo, Lighting, OutOfRange, Performance, Rgb, led_color,
+    set_led_color,
 };
 pub use table::Table;
 

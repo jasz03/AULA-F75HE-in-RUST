@@ -5,7 +5,7 @@ use crate::{
     draft::EffectColor,
     gif_library,
     lighting_screen::color_choice,
-    theme,
+    startup, theme,
     worker::Request,
 };
 use eframe::egui::{
@@ -30,6 +30,8 @@ pub struct Folders {
     pub backups: PathBuf,
     pub profiles: PathBuf,
     pub gifs: PathBuf,
+    /// Registry key with the programs that Windows opens at sign-in.
+    pub sign_in: String,
 }
 
 pub struct ProfilesScreen {
@@ -41,6 +43,8 @@ pub struct ProfilesScreen {
     /// Tables in the selected file that differ from the keyboard, once known.
     differs: Option<Vec<Table>>,
     pub auto: AutoProfiles,
+    /// Windows opens the app at sign-in.
+    at_sign_in: bool,
     /// The right panel shows auto profiles, not the details of a file.
     show_auto: bool,
     /// Why the auto profiles were not saved.
@@ -126,6 +130,7 @@ impl ProfilesScreen {
     pub fn new(folders: Folders) -> Self {
         let mut screen = Self {
             auto: AutoProfiles::load(folders.profiles.clone()),
+            at_sign_in: startup::is_on(&folders.sign_in),
             show_auto: false,
             auto_problem: None,
             browsing: None,
@@ -265,7 +270,21 @@ impl ProfilesScreen {
 
     fn auto_controls(&mut self, ui: &mut Ui) {
         let mut rules = self.auto.rules.clone();
-        ui.checkbox(&mut rules.on, "Switch profiles automatically");
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut rules.on, "Switch profiles automatically");
+            ui.add_space(2.0 * theme::GRID);
+            let sign_in = &self.folders.sign_in;
+            let start = ui
+                .checkbox(&mut self.at_sign_in, "Start with Windows")
+                .on_hover_text("Opens hidden near the clock when you sign in.");
+            if start.changed() {
+                let changed = startup::set(sign_in, self.at_sign_in);
+                self.auto_problem = changed
+                    .err()
+                    .map(|error| format!("Start with Windows not changed: {error}"));
+                self.at_sign_in = startup::is_on(sign_in);
+            }
+        });
         theme::note(
             ui,
             "For the app in front for 3 seconds. Profiles change triggers and keys, never the \

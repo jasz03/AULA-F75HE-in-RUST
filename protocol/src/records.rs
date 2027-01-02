@@ -198,6 +198,43 @@ impl Actuation {
     }
 }
 
+/// Settings on Aula Hub's Performance page (bytes 5 and 11 of table 0x11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Performance {
+    /// Place in [`Self::RATES`]. Aula Hub stored 1 kHz and 8 kHz this way and
+    /// read 4 kHz back. The others follow from the order of its list.
+    pub rate: u8,
+    pub stability: bool,
+}
+
+impl Performance {
+    /// Where the two settings are in the table.
+    pub const BYTES: [usize; 2] = [5, 11];
+    pub const RATES: [&str; 7] = [
+        "125 Hz", "250 Hz", "500 Hz", "1 kHz", "2 kHz", "4 kHz", "8 kHz",
+    ];
+
+    pub fn parse(table: &[u8; 64]) -> Self {
+        Self {
+            rate: table[5],
+            stability: table[11] != 0,
+        }
+    }
+
+    /// Changes only what differs, or nothing if the rate does not exist.
+    pub fn store(self, table: &mut [u8; 64]) -> Result<(), OutOfRange> {
+        let now = Self::parse(table);
+        if self.rate != now.rate && usize::from(self.rate) >= Self::RATES.len() {
+            return Err(OutOfRange("polling rate"));
+        }
+        table[5] = self.rate;
+        if self.stability != now.stability {
+            table[11] = self.stability.into();
+        }
+        Ok(())
+    }
+}
+
 /// Dead zones for the whole keyboard, in 0.01 mm (bytes 8 and 9 of table 0x11).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeadZones {

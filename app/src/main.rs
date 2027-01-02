@@ -11,11 +11,14 @@ mod key_state;
 mod keyboard_view;
 mod keys_screen;
 mod lighting_screen;
+mod motion;
 mod music;
 mod profiles_screen;
+mod recorder;
 mod ripple;
 mod screen_sync;
 mod sound;
+mod startup;
 mod theme;
 mod tray;
 mod triggers_screen;
@@ -27,6 +30,7 @@ use eframe::egui;
 
 use profiles_screen::Folders;
 use std::{
+    env,
     fs::{self, File},
     path::Path,
     sync::mpsc,
@@ -45,13 +49,15 @@ fn main() -> eframe::Result {
         backups: project.join("backups"),
         profiles: project.join("profiles"),
         gifs: project.join("gifs"),
+        sign_in: startup::SIGN_IN.to_owned(),
     };
+    let in_tray = env::args().any(|argument| argument == startup::IN_TRAY);
     // Two copies would mix up each other's answers from the keyboard.
     let lock = fs::create_dir_all(&folders.backups)
         .and_then(|()| File::create(folders.backups.join("app.lock")))
         .expect("the project folder is writable");
     if lock.try_lock().is_err() {
-        if tray::show_running() {
+        if in_tray || tray::show_running() {
             return Ok(());
         }
         rfd::MessageDialog::new()
@@ -106,9 +112,9 @@ fn main() -> eframe::Result {
             });
             let ctx = cc.egui_ctx.clone();
             let tray = Tray::start(move || ctx.request_repaint());
-            Ok(Box::new(ui::App::new(
-                request_tx, event_rx, app_rx, tray, fixed, folders,
-            )))
+            let mut app = ui::App::new(request_tx, event_rx, app_rx, tray, fixed, folders);
+            app.start_hidden = in_tray;
+            Ok(Box::new(app))
         }),
     );
     let _ = worker_done.recv_timeout(Duration::from_secs(20));

@@ -1,4 +1,4 @@
-//! Actuation, Rapid Trigger and dead zones.
+//! Actuation, Rapid Trigger, dead zones, polling rate and Stability Mode.
 
 use crate::{
     draft::TriggerDraft,
@@ -7,7 +7,7 @@ use crate::{
     worker::Snapshot,
 };
 use eframe::egui::{self, ComboBox, Id, Response, Slider, Ui};
-use protocol::{Actuation, DeadZones, keys};
+use protocol::{Actuation, DeadZones, Performance, keys};
 use std::collections::BTreeSet;
 
 /// Press and release distance given to a key when Rapid Trigger is turned on.
@@ -19,6 +19,8 @@ pub struct TriggersScreen {
     selected: BTreeSet<usize>,
     /// The press and release distances move together.
     same: bool,
+    /// The right panel shows the performance settings, not the dead zones.
+    show_performance: bool,
 }
 
 /// A slider in millimetres over a value in 0.01 mm, as wide as the space allows.
@@ -103,7 +105,18 @@ impl TriggersScreen {
             |ui, panel| match panel {
                 0 => self.selection_controls(ui, saved),
                 1 => self.key_controls(ui, saved),
-                _ => self.dead_zone_controls(ui, saved),
+                _ => {
+                    ui.horizontal(|ui| {
+                        let show = &mut self.show_performance;
+                        ui.selectable_value(show, false, "Dead zones");
+                        ui.selectable_value(show, true, "Performance");
+                    });
+                    if self.show_performance {
+                        self.performance_controls(ui, saved);
+                    } else {
+                        self.dead_zone_controls(ui, saved);
+                    }
+                }
             },
         );
     }
@@ -224,8 +237,6 @@ impl TriggersScreen {
     }
 
     fn dead_zone_controls(&mut self, ui: &mut Ui, saved: &Snapshot) {
-        theme::heading(ui, "Dead zones");
-        theme::note(ui, "Whole keyboard.");
         let mut zones = self.draft.dead_zones(saved.dead_zones);
         let max = DeadZones::MAX.into();
         for (name, zone) in [
@@ -239,5 +250,24 @@ impl TriggersScreen {
             }
         }
         self.draft.set_dead_zones(saved.dead_zones, zones);
+    }
+
+    fn performance_controls(&mut self, ui: &mut Ui, saved: &Snapshot) {
+        let mut wanted = self.draft.performance(saved.performance);
+        let label = ui.label("Polling rate").id;
+        let rate = Performance::RATES.get(usize::from(wanted.rate));
+        ComboBox::from_id_salt("rate")
+            .selected_text(*rate.unwrap_or(&"Unknown"))
+            .width(ui.available_width())
+            .show_ui(ui, |ui| {
+                for (number, name) in (0..).zip(Performance::RATES) {
+                    ui.selectable_value(&mut wanted.rate, number, name);
+                }
+            })
+            .response
+            .labelled_by(label);
+        ui.checkbox(&mut wanted.stability, "Stability Mode");
+        theme::note(ui, "Experimental: rates other than 1, 4 and 8 kHz.");
+        self.draft.set_performance(saved.performance, wanted);
     }
 }

@@ -6,6 +6,7 @@ use crate::{
     gif_library,
     keyboard_view::{self, Look, Touch},
     lighting_screen::{LightingScreen, live_problem},
+    motion::{self, Direction, Motion, Pattern},
     theme,
     worker::{Request, Snapshot},
 };
@@ -44,6 +45,9 @@ pub struct AnimationScreen {
     /// The frame that the timeline was last moved to.
     shown: Option<usize>,
     loading: Option<Receiver<Result<Gif, String>>>,
+    /// The left panel shows the ready-made motions, not the paint color.
+    show_motion: bool,
+    motion: Motion,
 }
 
 fn name_problem(name: &str) -> Option<&'static str> {
@@ -55,6 +59,20 @@ fn name_problem(name: &str) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+fn choice<T: Copy + PartialEq>(ui: &mut Ui, name: &str, all: &[(T, &str)], chosen: &mut T) {
+    let now = all.iter().find(|(value, _)| value == chosen);
+    ComboBox::from_id_salt(name)
+        .selected_text(now.map_or("", |(_, text)| text))
+        .width(112.0)
+        .show_ui(ui, |ui| {
+            for (value, text) in all {
+                ui.selectable_value(chosen, *value, *text);
+            }
+        })
+        .response
+        .widget_info(|| WidgetInfo::labeled(Role::ComboBox, true, name));
 }
 
 /// Colors by record number, as the keyboard picture wants them.
@@ -112,7 +130,15 @@ impl AnimationScreen {
         let problem = saved.map_or(Some("Connect the keyboard to play."), live_problem);
         theme::deck(ui, theme::DECK_HEIGHT, &[0.29, 0.71], |ui, panel| {
             if panel == 0 {
-                self.color_controls(ui, lighting, problem);
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.show_motion, false, "Color");
+                    ui.selectable_value(&mut self.show_motion, true, "Motion");
+                });
+                if self.show_motion {
+                    self.motion_controls(ui);
+                } else {
+                    self.color_controls(ui, lighting, problem);
+                }
                 return;
             }
             let said = self.file_controls(ui);
@@ -130,7 +156,6 @@ impl AnimationScreen {
         lighting: &mut LightingScreen,
         problem: Option<&str>,
     ) {
-        theme::heading(ui, "Color");
         ui.horizontal(|ui| {
             let label = theme::field_label(ui, "Paint color");
             ui.color_edit_button_srgb(&mut lighting.brush)
@@ -158,6 +183,44 @@ impl AnimationScreen {
                 )
             },
         );
+    }
+
+    /// Ready-made frames, to play as they are or to paint on.
+    fn motion_controls(&mut self, ui: &mut Ui) {
+        let motion = &mut self.motion;
+        ui.horizontal(|ui| {
+            choice(ui, "Pattern", &Pattern::ALL, &mut motion.pattern);
+            choice(ui, "Direction", &Direction::ALL, &mut motion.direction);
+        });
+        let mut create = false;
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(motion.pattern != Pattern::Rainbow, |ui| {
+                let label = theme::field_label(ui, "Colors");
+                let colors = [
+                    (&mut motion.color, "Main color"),
+                    (&mut motion.background, "Second color"),
+                ];
+                for (color, about) in colors {
+                    ui.color_edit_button_srgb(color)
+                        .labelled_by(label)
+                        .on_hover_text(about);
+                }
+            });
+            create = ui.button("Create").clicked();
+        });
+        ui.horizontal(|ui| {
+            let label = theme::field_label(ui, "Frames");
+            ui.spacing_mut().slider_width = 80.0;
+            ui.add(Slider::new(&mut motion.frames, motion::FRAMES))
+                .labelled_by(label);
+        });
+        theme::note(ui, "Replaces all frames. Undo brings them back.");
+        if create {
+            self.editor
+                .replace(Animation::from_motion(self.motion.frames()));
+            self.first = 0;
+            self.next_frame = Some(0.0);
+        }
     }
 
     /// Name, library, save and undo.

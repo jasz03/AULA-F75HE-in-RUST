@@ -212,6 +212,32 @@ fn restore_keys() {
     println!("both key layers match {path}");
 }
 
+/// Gives F8 to F12 shortcuts and mouse buttons that Aula Hub was not seen to store. Only
+/// command 0x22 is enabled. `restore_keys` puts the keys back.
+///
+/// All three mouse buttons worked. Of both shortcuts, Windows saw only C and S, without the
+/// modifiers, so the app stores shortcuts as macros.
+#[test]
+#[ignore = "writes to the real keyboard"]
+fn set_shortcut_and_mouse_keys() {
+    let records = [
+        [2, 0x01, 0x06, 0],
+        [2, 0x0A, 0x16, 0],
+        [1, 1, 1, 0],
+        [1, 1, 2, 0],
+        [1, 1, 4, 0],
+    ];
+    let mut session = writable_session(Table::Keymap);
+    session
+        .update(Table::Keymap, |table| {
+            table.as_chunks_mut().0[8..13].copy_from_slice(&records);
+        })
+        .unwrap();
+    let table = session.read_table(Table::Keymap).unwrap();
+    assert_eq!(table.as_chunks().0[8..13], records);
+    println!("F8 to F12 written and read back");
+}
+
 /// Times the plug check. Sends nothing to the keyboard.
 #[test]
 #[ignore = "needs the real keyboard"]

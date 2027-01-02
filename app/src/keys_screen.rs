@@ -1,15 +1,21 @@
-//! Remapping on both layers, key pairs, Hold/Tap, Toggle and DKS.
+//! Remapping on both layers, key pairs, Hold/Tap, Toggle, DKS and macros.
 
 use crate::{
     draft::{KeysDraft, Layer},
+    key_state,
     keyboard_view::{self, Look, Touch},
+    recorder::{LONGEST_DELAY, Recorder},
     theme,
     worker::Snapshot,
 };
 use eframe::egui::{
-    self, Button, ComboBox, Id, Role, Slider, SliderClamping, Ui, WidgetInfo, vec2,
+    self, Button, ComboBox, DragValue, Id, Role, ScrollArea, Slider, SliderClamping, Ui,
+    WidgetInfo, vec2,
 };
-use protocol::{DKS_KEYS, Dks, DksPoint, DksStep, Key, KeyAction, SocdMode, keys};
+use protocol::{
+    DKS_KEYS, Dks, DksPoint, DksStep, Key, KeyAction, Macro, MacroStep, SocdMode, keys,
+};
+use std::time::Instant;
 
 /// What the Advanced panel offers.
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -19,6 +25,42 @@ enum Advanced {
     HoldTap,
     Toggle,
     Dks,
+    Macro,
+}
+
+/// The shortcut that the Macro panel would make.
+#[derive(Clone, Copy)]
+struct Shortcut {
+    /// In the order of [`MODIFIERS`].
+    modifiers: [bool; 4],
+    usage: u8,
+}
+
+const MODIFIERS: [(u8, &str); 4] = [
+    (0xE0, "Ctrl"),
+    (0xE1, "Shift"),
+    (0xE2, "Alt"),
+    (0xE3, "Win"),
+];
+/// Time between the steps of a shortcut, as Aula Hub suggests.
+const SHORTCUT_DELAY: u16 = 10;
+
+impl Default for Shortcut {
+    fn default() -> Self {
+        Self {
+            modifiers: [true, false, false, false],
+            usage: 0x06,
+        }
+    }
+}
+
+/// Tells which keys are down.
+pub struct Pressed(pub fn() -> Vec<usize>);
+
+impl Default for Pressed {
+    fn default() -> Self {
+        Self(key_state::pressed)
+    }
 }
 
 #[derive(Default)]
@@ -27,6 +69,10 @@ pub struct KeysScreen {
     layer: Layer,
     selected: Option<usize>,
     advanced: Advanced,
+    shortcut: Shortcut,
+    pub pressed: Pressed,
+    /// A macro being recorded for this key.
+    recorder: Option<(usize, Recorder)>,
 }
 
 fn key(index: usize) -> Key {
@@ -46,6 +92,7 @@ fn describe(action: KeyAction) -> &'static str {
         KeyAction::HoldTap { .. } => "Hold/Tap",
         KeyAction::Toggle(_) => "Toggle",
         KeyAction::Dks(_) => "DKS",
+        KeyAction::Macro(_) => "Macro",
         KeyAction::Other(_) => "Built-in function",
         named => named.name().unwrap_or("Unknown key"),
     }
@@ -63,6 +110,9 @@ fn caption(key: &Key, action: KeyAction) -> String {
         KeyAction::Other(_) => "Built-in",
         // Hold/Tap is too wide for a cap.
         KeyAction::HoldTap { .. } => "Hold",
+        KeyAction::Mouse(1) => "L click",
+        KeyAction::Mouse(2) => "R click",
+        KeyAction::Mouse(4) => "M click",
         action if action == KeyAction::factory(key) => "",
         action => describe(action),
     };
@@ -140,8 +190,97 @@ fn slider(ui: &mut Ui, label: Id, value: &mut f32, range: [f32; 2], step: f64, u
     ui.add(slider).labelled_by(label).changed()
 }
 
+fn delay_field(ui: &mut Ui, delay: &mut u16) -> egui::Response {
+    ui.add(DragValue::new(delay).range(1..=LONGEST_DELAY).suffix(" ms"))
+}
+
+const STEP_HEIGHT: f32 = 24.0;
+const STEP_GAP: f32 = 4.0;
+const STEP_COLUMNS: usize = 2;
+const DELAY_WIDTH: f32 = 72.0;
+
+/// The steps with their times, two in a row. Without any left, the macro is removed.
+fn step_list(ui: &mut Ui, steps: &mut Macro) {
+    ui.spacing_mut().interact_size.y = STEP_HEIGHT;
+    ui.spacing_mut().button_padding = vec2(6.0, 2.0);
+    ui.spacing_mut().item_spacing = vec2(STEP_GAP, STEP_GAP);
+    let row = STEP_HEIGHT + STEP_GAP;
+    let whole_rows = ((ui.available_height() + STEP_GAP) / row).floor().max(1.0);
+    let mut removed = None;
+    let list = ScrollArea::vertical()
+        .id_salt("steps")
+        .max_height(whole_rows * row - STEP_GAP);
+    list.show(ui, |ui| {
+        let width = ui.available_width();
+        let cell = (width - 3.0 * STEP_GAP) / STEP_COLUMNS as f32;
+        for (at, pair) in steps.steps.chunks_mut(STEP_COLUMNS).enumerate() {
+            let (area, _) = ui.allocate_exact_size(vec2(width, STEP_HEIGHT), egui::Sense::hover());
+            // A row that is cut off would reach under the bottom bar.
+            if !ui.clip_rect().expand(1.0).contains_rect(area) {
+                continue;
+            }
+            let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(area));
+            ui.horizontal(|ui| {
+                for (column, step) in pair.iter_mut().enumerate() {
+                    let number = at * STEP_COLUMNS + column;
+                    if step_cell(ui, number + 1, step, cell) {
+                        removed = Some(number);
+                    }
+                    ui.add_space(2.0 * STEP_GAP);
+                }
+            });
+        }
+    });
+    if let Some(number) = removed {
+        steps.remove(number);
+    }
+}
+
+/// Returns whether the step should go.
+fn step_cell(ui: &mut Ui, number: usize, step: &mut MacroStep, width: f32) -> bool {
+    let name = match step.key() {
+        Some((usage, true)) => format!("{} down", describe(KeyAction::Key(usage))),
+        Some((usage, false)) => format!("{} up", describe(KeyAction::Key(usage))),
+        None => "Unknown step".into(),
+    };
+    let text_width = width - DELAY_WIDTH - STEP_HEIGHT - 2.0 * STEP_GAP;
+    let label = ui
+        .allocate_ui_with_layout(
+            vec2(text_width, STEP_HEIGHT),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_width(text_width);
+                ui.add(egui::Label::new(format!("{number}. {name}")).truncate())
+            },
+        )
+        .inner;
+    let mut delay = step.delay();
+    let field = DragValue::new(&mut delay)
+        .range(1..=LONGEST_DELAY)
+        .suffix(" ms");
+    let field = ui.add_sized([DELAY_WIDTH, STEP_HEIGHT], field);
+    if field.labelled_by(label.id).changed() {
+        step.set_delay(delay);
+    }
+    let remove = ui.add_sized([STEP_HEIGHT; 2], Button::new("×"));
+    remove.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Remove step {number}")));
+    remove
+        .on_hover_text("Removes this key press and its release.")
+        .clicked()
+}
+
 impl KeysScreen {
+    pub fn recording(&self) -> bool {
+        self.recorder.is_some()
+    }
+
+    /// Drops what was recorded so far.
+    pub fn stop_recording(&mut self) {
+        self.recorder = None;
+    }
+
     pub fn revert(&mut self) {
+        self.recorder = None;
         self.draft = KeysDraft::default();
     }
 
@@ -229,6 +368,7 @@ impl KeysScreen {
                     KeyAction::HoldTap { .. } => Advanced::HoldTap,
                     KeyAction::Toggle(_) => Advanced::Toggle,
                     KeyAction::Dks(_) => Advanced::Dks,
+                    KeyAction::Macro(_) => Advanced::Macro,
                     _ => self.advanced,
                 };
             }
@@ -255,7 +395,7 @@ impl KeysScreen {
         theme::note(ui, "Click a key to change what it does.");
         theme::note(
             ui,
-            "Experimental: media keys, and pair choices other than the last or deeper key.",
+            "Experimental: media and browser keys, and pair choices other than the last or deeper key.",
         );
     }
 
@@ -351,6 +491,7 @@ impl KeysScreen {
         ui.scope(|ui| {
             ui.spacing_mut().interact_size.y = 24.0;
             ui.spacing_mut().button_padding.y = 2.0;
+            ui.spacing_mut().item_spacing.x = 5.0;
             ui.horizontal(|ui| {
                 theme::heading(ui, "Advanced");
                 for (kind, name) in [
@@ -358,6 +499,7 @@ impl KeysScreen {
                     (Advanced::HoldTap, "Hold/Tap"),
                     (Advanced::Toggle, "Toggle"),
                     (Advanced::Dks, "DKS"),
+                    (Advanced::Macro, "Macro"),
                 ] {
                     ui.selectable_value(&mut self.advanced, kind, name);
                 }
@@ -373,6 +515,7 @@ impl KeysScreen {
         }
         let action = self.action(saved, index);
         match (self.advanced, action) {
+            (Advanced::Macro, _) => self.macro_controls(ui, saved, index),
             (Advanced::Pair, _) => self.pair_controls(ui, saved, index),
             (Advanced::HoldTap, KeyAction::HoldTap { hold, tap, delay }) => {
                 self.hold_tap_controls(ui, saved, index, [hold, tap, delay]);
@@ -525,6 +668,125 @@ impl KeysScreen {
         }
         if dks != before {
             self.draft.set_dks(saved, index, number, dks);
+        }
+    }
+
+    /// A shortcut, or a recording whose steps can be changed.
+    fn macro_controls(&mut self, ui: &mut Ui, saved: &Snapshot, index: usize) {
+        let action = self.action(saved, index);
+        if action.locked() || matches!(action, KeyAction::Socd { .. }) {
+            theme::note(ui, "This key cannot play a macro.");
+            return;
+        }
+        let slot = match action {
+            KeyAction::Macro(slot) if usize::from(slot) < saved.macros.len() => Some(slot),
+            _ => self.draft.free_slot(saved),
+        };
+        let Some(slot) = slot else {
+            theme::note(ui, "This app cannot read the macros on this keyboard.");
+            return;
+        };
+        let room = self.draft.macro_room(saved, slot);
+        self.record(ui, saved, index, slot);
+        let recording = self.recorder.is_some();
+        let before = match action {
+            KeyAction::Macro(_) => self.draft.macro_in(saved, slot),
+            _ => Macro::default(),
+        };
+        let mut steps = before.clone();
+
+        ui.add_enabled_ui(!recording, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for (on, (_, name)) in self.shortcut.modifiers.iter_mut().zip(MODIFIERS) {
+                    ui.checkbox(on, name);
+                }
+                let current = KeyAction::Key(self.shortcut.usage);
+                if let Some(KeyAction::Key(usage)) =
+                    key_choice(ui, "Key of the shortcut", current, 80.0, false)
+                {
+                    self.shortcut.usage = usage;
+                }
+                let held = self.shortcut.modifiers.iter().zip(MODIFIERS);
+                let held = held.filter(|(on, _)| **on).map(|(_, (usage, _))| usage);
+                let usages: Vec<u8> = held.chain([self.shortcut.usage]).collect();
+                let fits = 2 * usages.len() <= room;
+                let button = ui.add_enabled(fits, Button::new("Use"));
+                if button
+                    .on_hover_text("Makes this shortcut the macro.")
+                    .clicked()
+                {
+                    steps = Macro::shortcut(&usages, SHORTCUT_DELAY);
+                }
+            });
+        });
+        ui.horizontal(|ui| {
+            if let Some((_, recorder)) = &self.recorder {
+                let text = format!("{} of {room} steps", recorder.steps());
+                if ui.button("Stop recording").clicked() {
+                    steps = self.finish_recording();
+                }
+                ui.label(text);
+                return;
+            }
+            let record = ui.add_enabled(room >= 2, Button::new("Record"));
+            if record.clicked() {
+                let held = (self.pressed.0)();
+                self.recorder = Some((index, Recorder::new(held, room, Instant::now())));
+            }
+            if !steps.steps.is_empty() {
+                let mut all = steps.steps[0].delay();
+                let label = ui.label("All delays");
+                if delay_field(ui, &mut all).labelled_by(label.id).changed() {
+                    steps.steps.iter_mut().for_each(|step| step.set_delay(all));
+                }
+            }
+            theme::note(ui, format!("{} of {room} steps", steps.steps.len()));
+        });
+        if recording {
+            theme::note(
+                ui,
+                "Press the keys now. It stops when this window is no longer in front.",
+            );
+        } else if steps.steps.is_empty() {
+            theme::note(
+                ui,
+                "Plays once for each press. Some games do not allow macros.",
+            );
+        } else {
+            step_list(ui, &mut steps);
+        }
+        if steps != before {
+            if steps.steps.is_empty() {
+                let factory = KeyAction::factory(&key(index));
+                self.set(saved, index, factory);
+            } else {
+                self.draft.set_macro(saved, index, slot, steps);
+            }
+        }
+    }
+
+    fn finish_recording(&mut self) -> Macro {
+        let recorder = self.recorder.take();
+        recorder.map_or_else(Macro::default, |(_, recorder)| recorder.finish())
+    }
+
+    /// Follows the keys while a macro is recorded.
+    fn record(&mut self, ui: &Ui, saved: &Snapshot, index: usize, slot: u8) {
+        let Some((of, recorder)) = &mut self.recorder else {
+            return;
+        };
+        if *of != index {
+            self.recorder = None;
+            return;
+        }
+        let room = recorder.update((self.pressed.0)(), Instant::now());
+        ui.ctx().request_repaint();
+        if !room || !ui.input(|input| input.focused) {
+            let recorded = self.finish_recording();
+            if !recorded.steps.is_empty() {
+                self.draft.set_macro(saved, index, slot, recorded);
+            }
         }
     }
 

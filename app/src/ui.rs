@@ -15,13 +15,14 @@ use eframe::egui::{
     UiBuilder, ViewportCommand, vec2,
 };
 use protocol::{DeviceInfo, Lighting, Link, Table};
+use std::mem;
 use std::sync::{
     PoisonError,
     mpsc::{Receiver, Sender},
 };
 
 /// Tables this app may write.
-pub const WRITABLE: [Table; 7] = [
+pub const WRITABLE: [Table; 8] = [
     Table::GameMode,
     Table::Keymap,
     Table::Lighting,
@@ -29,6 +30,7 @@ pub const WRITABLE: [Table; 7] = [
     Table::FnKeymap,
     Table::Actuation,
     Table::Dks,
+    Table::Macros,
 ];
 
 /// Space kept under the keyboard, the same on each screen so that it never moves.
@@ -82,6 +84,8 @@ pub struct App {
     fixed: FixedKeys,
     /// Exit was chosen, so the window may really close.
     exiting: bool,
+    /// Hides the window as soon as it opens.
+    pub start_hidden: bool,
     state: State,
     screen: Screen,
     lighting: LightingScreen,
@@ -114,6 +118,7 @@ impl App {
             tray,
             fixed,
             exiting: false,
+            start_hidden: false,
             state: State::Searching,
             screen: Screen::Keyboard,
             lighting: LightingScreen::new(folders.gifs.clone()),
@@ -226,6 +231,9 @@ impl App {
 
     /// Closing the window only hides it, so that live lighting and auto profiles go on.
     fn follow_tray(&mut self, ctx: &egui::Context) {
+        if mem::take(&mut self.start_hidden) && self.tray.shown() {
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        }
         while let Some(event) = self.tray.event() {
             match event {
                 TrayEvent::Open => {
@@ -681,6 +689,23 @@ fn battery(snapshot: &Snapshot) -> String {
 }
 
 impl eframe::App for App {
+    /// While a macro is recorded, its keys must not work the window too.
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        if self.keys.recording() {
+            let typed = |event: &egui::Event| {
+                matches!(
+                    event,
+                    egui::Event::Key { .. }
+                        | egui::Event::Text(_)
+                        | egui::Event::Copy
+                        | egui::Event::Cut
+                        | egui::Event::Paste(_)
+                )
+            };
+            input.events.retain(|event| !typed(event));
+        }
+    }
+
     /// Also runs while the window is minimized or hidden.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.follow_tray(ctx);
@@ -692,6 +717,9 @@ impl eframe::App for App {
             *self.fixed.lock().unwrap_or_else(PoisonError::into_inner) = colors;
         }
         self.switch_profile();
+        if self.screen != Screen::Keys {
+            self.keys.stop_recording();
+        }
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
@@ -756,6 +784,8 @@ mod tests {
         auto_profiles::{AutoProfiles, Light, Rule, Rules},
         draft::EffectColor,
         gif_import::Gif,
+        keys_screen::Pressed,
+        startup::{self, TestList},
         worker,
     };
     use device::{Backup, MockKeyboard, Transport};
@@ -763,7 +793,9 @@ mod tests {
         Harness,
         kittest::{NodeT, Queryable},
     };
-    use protocol::{DeadZones, KeyAction, Request as Frame, SocdMode, Table, led_color};
+    use protocol::{
+        DeadZones, KeyAction, Macro, Performance, Request as Frame, SocdMode, Table, led_color,
+    };
     use std::{
         io,
         path::Path,
@@ -812,6 +844,7 @@ mod tests {
         backups: tempfile::TempDir,
         apps: Sender<String>,
         tray: Sender<TrayEvent>,
+        startup: TestList,
     }
 
     /// The window wired to a worker as in `main`, with a mock holding the tables read
@@ -838,10 +871,12 @@ mod tests {
         let (event_tx, event_rx) = mpsc::channel();
         let (apps, app_rx) = mpsc::channel();
         let backups = tempfile::tempdir().unwrap();
+        let startup = TestList::new(&backups.path().file_name().unwrap().to_string_lossy());
         let folders = Folders {
             backups: backups.path().to_owned(),
             profiles: backups.path().join("profiles"),
             gifs: backups.path().join("gifs"),
+            sign_in: startup.0.clone(),
         };
         let fixed = FixedKeys::default();
         let config = worker::Config {
@@ -883,10 +918,22 @@ mod tests {
             backups,
             apps,
             tray,
+            startup,
         }
     }
 
     impl Window {
+        fn wait_until_gone(&mut self, text: &str) {
+            for _ in 0..300 {
+                self.harness.step();
+                if self.harness.query_by_label_contains(text).is_none() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            panic!("still shows {text:?}");
+        }
+
         fn wait_for(&mut self, text: &str) {
             for _ in 0..300 {
                 self.harness.step();
@@ -1172,6 +1219,9 @@ mod tests {
             check(&mut window);
             window.click("Play preview");
             check(&mut window);
+            window.click("Motion");
+            check(&mut window);
+            window.click("Color");
 
             window.click("Triggers");
             check(&mut window);
@@ -1183,6 +1233,9 @@ mod tests {
             let triggers = &mut window.harness.state_mut().triggers;
             // The switch with the longest name.
             triggers.edit_selected(&saved, |key| key.axis = 2);
+            check(&mut window);
+            window.click("Performance");
+            window.click("Stability Mode");
             check(&mut window);
 
             window.click("Keys");
@@ -1196,6 +1249,15 @@ mod tests {
             check(&mut window);
             window.click("Base");
             window.click("E");
+            window.click("Macro");
+            check(&mut window);
+            window.harness.state_mut().keys.pressed = Pressed(Vec::new);
+            window.click("Record");
+            check(&mut window);
+            window.click("Stop recording");
+            (0..4).for_each(|_| window.click("Use"));
+            check(&mut window);
+            window.click("Reset key");
             for kind in ["Hold/Tap", "Toggle", "DKS"] {
                 window.click(kind);
                 check(&mut window);
@@ -1456,6 +1518,41 @@ mod tests {
     }
 
     #[test]
+    fn performance_changes_only_its_own_bytes() {
+        let mut window = Window::lighting(|_| {});
+        window.click("Triggers");
+        let before = window.table(Table::GameMode);
+        window.click("Performance");
+        window.click("Stability Mode");
+        window.wait_for("You changed the performance. Not applied yet.");
+        window
+            .harness
+            .get_by_role_and_label(egui::Role::ComboBox, "Polling rate")
+            .click();
+        window.harness.run_steps(3);
+        window.click("1 kHz");
+        window.click("Apply to keyboard");
+        window.wait_for("Applied.");
+        assert_eq!(window.write_opcodes(), [0x21]);
+        let mut expected = before;
+        // As Aula Hub stored 1 kHz and Stability Mode off.
+        (expected[5], expected[11]) = (3, 0);
+        assert_eq!(window.table(Table::GameMode), expected);
+
+        let wrong = Performance {
+            rate: 7,
+            stability: true,
+        };
+        let saved = window.saved();
+        let draft = &mut window.harness.state_mut().triggers.draft;
+        draft.set_performance(saved.performance, wrong);
+        window.harness.step();
+        window.click("Apply to keyboard");
+        window.wait_for("Not applied: the polling rate is out of range");
+        assert_eq!(window.table(Table::GameMode), expected);
+    }
+
+    #[test]
     fn changing_an_effect_sends_the_chosen_color_not_the_reported_one() {
         let mut window = Window::lighting(|_| {});
         let State::Connected(saved) = window.harness.state().state.clone() else {
@@ -1699,12 +1796,8 @@ mod tests {
         window.click("Restore the backup");
         window.wait_for("Done. The keyboard matches");
         assert_eq!(window.color(33), [0x69, 0x11, 0xF9]);
-        assert!(
-            window
-                .harness
-                .query_by_label_contains("Apply is off")
-                .is_none()
-        );
+        // The new state follows just after the result.
+        window.wait_until_gone("Apply is off");
     }
 
     #[test]
@@ -1950,6 +2043,21 @@ mod tests {
     /// Record number of Q.
     fn q() -> usize {
         protocol::keys().find(|key| key.label == "Q").unwrap().index
+    }
+
+    #[test]
+    fn an_automatic_switch_keeps_the_polling_rate_and_stability_mode() {
+        let mut window = window_with_rules(Link::Usb);
+        let mut table = window.table(Table::GameMode);
+        let top = table[8];
+        (table[5], table[8], table[11]) = (3, top + 1, 0);
+        let mut mock = window.keyboard.0.lock().unwrap();
+        mock.set_table(Table::GameMode, &table);
+        drop(mock);
+        window.apps.send("game.exe".into()).unwrap();
+        window.wait_for("Switched to the triggers and keys of \"Game\".");
+        table[8] = top;
+        assert_eq!(window.table(Table::GameMode), table);
     }
 
     /// A window with profiles "Typing", the settings it starts with, and "Game", where Q
@@ -2511,6 +2619,29 @@ mod tests {
     }
 
     #[test]
+    fn a_motion_fills_the_timeline_and_can_be_undone() {
+        let mut window = window_on(Link::Usb, true, || false, |_| {});
+        window.wait_for("Connected by USB-C");
+        window.click("Animation");
+        window.click("G");
+        window.click("Motion");
+        window.click("Pattern");
+        window.click("Wave");
+        window.click("Direction");
+        window.click("Down");
+        window.click("Create");
+        // The preview may already have moved on.
+        window.wait_for("Frame 20 of 20");
+        window.click("Play on keyboard");
+        window.wait_for("Stop");
+        window.click("Stop");
+        window.wait_for("Play on keyboard");
+        assert_eq!(window.write_opcodes(), [0x32, 0x36], "nothing stored");
+        window.click("Undo");
+        window.harness.get_by_label("Frame 1 of 1");
+    }
+
+    #[test]
     fn a_long_timeline_is_reached_by_clicks_alone() {
         let mut window = window(false, |_| {});
         window.click("Animation");
@@ -2527,6 +2658,107 @@ mod tests {
         window.harness.get_by_label("Not saved");
         window.click("Play on keyboard");
         assert!(!window.harness.state().busy);
+    }
+
+    #[test]
+    fn a_shortcut_is_stored_the_way_aula_hub_does_and_can_be_removed() {
+        let mut window = window(true, |_| {});
+        window.wait_for("Connected by 2.4 GHz dongle");
+        window.click("Keys");
+        window.click("F8");
+        window.click("Macro");
+        window.click("Use");
+        window.wait_for("You changed 1 key");
+        window.harness.get_by_label("1. Ctrl down");
+        window.harness.get_by_label("4. Ctrl up");
+        window.click("Apply to keyboard");
+        window.wait_for("Applied.");
+        // The macro first, so that the key never plays an empty one.
+        assert_eq!(window.write_opcodes(), [0x25, 0x22]);
+        let keyboard = window.keyboard.0.lock().unwrap();
+        assert_eq!(keyboard.table(Table::Keymap)[32..36], [6, 0, 0, 1]);
+        let macros = keyboard.table(Table::Macros).to_vec();
+        drop(keyboard);
+        assert_eq!(macros[..8], [0x90, 1, 0, 0, 0, 0, 0, 0]);
+        let expected = [
+            8, 0, 0, 0, 10, 0, 0xE0, 0xB0, 10, 0, 6, 0xB0, 10, 0, 6, 0x30, 10, 0, 0xE0, 0x30, 0,
+        ];
+        assert_eq!(macros[400..421], expected);
+
+        window.wait_for("4 of 27 steps");
+        window.click("Remove step 2");
+        window.wait_for("2 of 27 steps");
+        window.harness.get_by_label("2. Ctrl up");
+        window.click("Reset key");
+        window.click("Apply to keyboard");
+        window.wait_for("Applied.");
+        let keyboard = window.keyboard.0.lock().unwrap();
+        assert_eq!(keyboard.table(Table::Keymap)[32..36], [0; 4]);
+    }
+
+    #[test]
+    fn a_macro_is_recorded_until_the_button_or_another_key() {
+        static HELD: AtomicUsize = AtomicUsize::new(NONE);
+        let mut window = window(true, |_| {});
+        window.wait_for("Connected by 2.4 GHz dongle");
+        window.harness.state_mut().keys.pressed = Pressed(|| match HELD.load(Ordering::Relaxed) {
+            NONE => vec![],
+            key => vec![key],
+        });
+        window.click("Keys");
+        window.click("F8");
+        window.click("Macro");
+        window.click("Record");
+        // H and J, as they come from the keyboard, also reach the window.
+        for index in [54, 55] {
+            HELD.store(index, Ordering::Relaxed);
+            window.harness.key_press(egui::Key::Tab);
+            window.harness.step();
+            HELD.store(NONE, Ordering::Relaxed);
+            window.harness.step();
+        }
+        window.harness.get_by_label("4 of 27 steps");
+        window.click("Stop recording");
+        window.wait_for("1. H down");
+        window.harness.get_by_label("4. J up");
+
+        window.click("Record");
+        window.click("F9");
+        assert!(!window.harness.state().keys.recording());
+        window.click("F8, changed");
+        window.wait_for("1. H down");
+        window.click("Record");
+        window.click("Lighting");
+        assert!(!window.harness.state().keys.recording());
+    }
+
+    #[test]
+    fn macros_share_the_space_and_unused_ones_make_room() {
+        let mut window = window(true, |mock| {
+            // 20 steps that no key plays.
+            let mut macros = vec![Macro::default(); 100];
+            macros[5] = Macro::shortcut(&[4; 10], 10);
+            let table = Macro::build_table(&macros).unwrap();
+            mock.set_table(Table::Macros, &table);
+        });
+        window.wait_for("Connected by 2.4 GHz dongle");
+        window.click("Keys");
+        let saved = window.saved();
+        let draft = &mut window.harness.state_mut().keys.draft;
+        let long = Macro::shortcut(&[4, 5, 6, 7, 8, 9], 10);
+        draft.set_macro(&saved, 8, 0, long.clone());
+        assert_eq!(draft.macros()[&5], Macro::default(), "made room");
+        assert_eq!(draft.free_slot(&saved), Some(1));
+        assert_eq!(draft.macro_room(&saved, 1), 14);
+        draft.set_macro(&saved, 9, 1, Macro::shortcut(&[4; 8], 10));
+        assert!(!draft.macros().contains_key(&1), "does not fit");
+        window.harness.step();
+        window.click("Apply to keyboard");
+        window.wait_for("Applied.");
+        let stored = window.keyboard.0.lock().unwrap();
+        let macros = Macro::parse_table(stored.table(Table::Macros)).unwrap();
+        assert_eq!(macros[0], long);
+        assert!(macros[1..].iter().all(|one| one.steps.is_empty()));
     }
 
     /// Presses the X of the window and returns what the app asks Windows to do.
@@ -2562,6 +2794,35 @@ mod tests {
         window.harness.step();
         assert_eq!(commands(&window), [Close]);
         assert_eq!(press_x(&mut window), [], "closes");
+    }
+
+    #[test]
+    fn opened_by_windows_it_hides_once_if_it_has_an_icon() {
+        use ViewportCommand::{Focus, Minimized, Visible};
+        for (icon, expected) in [(true, vec![Visible(false)]), (false, vec![])] {
+            let mut window = window(true, |_| {});
+            let (tray, sender) = Tray::for_test(icon);
+            window.harness.state_mut().tray = tray;
+            window.harness.state_mut().start_hidden = true;
+            window.harness.step();
+            assert_eq!(commands(&window), expected);
+            sender.send(TrayEvent::Open).unwrap();
+            window.harness.step();
+            assert_eq!(commands(&window), [Visible(true), Minimized(false), Focus]);
+        }
+    }
+
+    #[test]
+    fn starting_with_windows_is_off_until_ticked() {
+        let mut window = window(false, |_| {});
+        let list = window.startup.0.clone();
+        window.click("Profiles");
+        window.click("Auto profiles");
+        assert!(!startup::is_on(&list));
+        window.click("Start with Windows");
+        assert!(startup::is_on(&list));
+        window.click("Start with Windows");
+        assert!(!startup::is_on(&list));
     }
 
     #[test]

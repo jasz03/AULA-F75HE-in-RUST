@@ -9,8 +9,8 @@ use crate::{
 };
 use device::{Backup, Error, Session, Transport};
 use protocol::{
-    Actuation, DeadZones, DeviceInfo, Dks, KeyAction, Lighting, Link, OutOfRange, RECORDS, Rgb,
-    Table, keys, led_color, set_led_color,
+    Actuation, DeadZones, DeviceInfo, Dks, KeyAction, Lighting, Link, Macro, OutOfRange,
+    Performance, RECORDS, Rgb, Table, keys, led_color, set_led_color,
 };
 use std::{
     collections::BTreeMap,
@@ -130,9 +130,12 @@ pub struct Snapshot {
     pub colors: Vec<Rgb>,
     pub actuation: Vec<Actuation>,
     pub dead_zones: DeadZones,
+    pub performance: Performance,
     pub base: Vec<KeyAction>,
     pub fn_layer: Vec<KeyAction>,
     pub dks: Vec<Dks>,
+    /// Every slot for macros. Empty if this app cannot read the table.
+    pub macros: Vec<Macro>,
     /// The last write was not confirmed, so only a restore is allowed.
     pub needs_restore: bool,
 }
@@ -160,7 +163,12 @@ fn snapshot<T: Transport>(session: &mut Session<T>) -> Result<Snapshot, Error> {
     let colors = session.read_table(Table::PerKeyRgb)?;
     let actuation = session.read_table(Table::Actuation)?;
     let game_mode = session.read_table(Table::GameMode)?;
+    let game_mode: &[u8; 64] = game_mode
+        .as_slice()
+        .try_into()
+        .expect("table size is fixed");
     let dks = session.read_table(Table::Dks)?;
+    let macros = session.read_table(Table::Macros)?;
     Ok(Snapshot {
         link: session.link(),
         info,
@@ -174,15 +182,12 @@ fn snapshot<T: Transport>(session: &mut Session<T>) -> Result<Snapshot, Error> {
             .iter()
             .map(Actuation::parse)
             .collect(),
-        dead_zones: DeadZones::parse(
-            game_mode
-                .as_slice()
-                .try_into()
-                .expect("table size is fixed"),
-        ),
+        dead_zones: DeadZones::parse(game_mode),
+        performance: Performance::parse(game_mode),
         base: key_actions(session, Table::Keymap)?,
         fn_layer: key_actions(session, Table::FnKeymap)?,
         dks: dks.as_chunks().0.iter().map(Dks::parse).collect(),
+        macros: Macro::parse_table(&macros).unwrap_or_default(),
         needs_restore: session.halted(),
     })
 }
@@ -229,10 +234,13 @@ fn apply_triggers<T: Transport>(
                 .try_for_each(|(&index, key)| key.store(&mut records[index]))
         })?;
     }
-    if draft.changes_dead_zones() {
+    if draft.changes_dead_zones() || draft.changes_performance() {
         update_checked(session, Table::GameMode, |table| {
             let table: &mut [u8; 64] = table.try_into().expect("table size is fixed");
-            draft.dead_zones(DeadZones::parse(table)).store(table)
+            if draft.changes_dead_zones() {
+                draft.dead_zones(DeadZones::parse(table)).store(table)?;
+            }
+            draft.performance(Performance::parse(table)).store(table)
         })?;
     }
     Ok(())
@@ -249,6 +257,27 @@ fn apply_keys<T: Transport>(session: &mut Session<T>, draft: &KeysDraft) -> Resu
         session
             .update(Table::Dks, edit)
             .map_err(|error| error.to_string())?;
+    }
+    if !draft.macros().is_empty() {
+        let mut fits = false;
+        let edit = |data: &mut [u8]| {
+            let Some(mut macros) = Macro::parse_table(data) else {
+                return;
+            };
+            for (slot, one) in draft.macros() {
+                macros[usize::from(*slot)] = one.clone();
+            }
+            if let Some(table) = Macro::build_table(&macros) {
+                data.copy_from_slice(&table);
+                fits = true;
+            }
+        };
+        session
+            .update(Table::Macros, edit)
+            .map_err(|error| error.to_string())?;
+        if !fits {
+            return Err("there is no room for this macro".into());
+        }
     }
     for (layer, table) in [(Layer::Base, Table::Keymap), (Layer::Fn, Table::FnKeymap)] {
         if draft.on(layer).next().is_none() {
@@ -305,7 +334,8 @@ fn restore<T: Transport>(session: &mut Session<T>, backup: &Backup) -> Result<Ve
 
 /// What an automatic switch may write. Never the lighting, because the user wants colors
 /// stored only by a click on Apply.
-const AUTOMATIC: [Table; 5] = [
+const AUTOMATIC: [Table; 6] = [
+    Table::Macros,
     Table::Dks,
     Table::GameMode,
     Table::Keymap,
@@ -313,7 +343,8 @@ const AUTOMATIC: [Table; 5] = [
     Table::Actuation,
 ];
 
-/// Writes only what differs. Nothing is written while a restore is needed.
+/// Writes only what differs. Nothing is written while a restore is needed. The polling rate
+/// and Stability Mode are not triggers or keys, so they stay as they are.
 fn switch_profile<T: Transport>(
     session: &mut Session<T>,
     config: &Config,
@@ -325,7 +356,16 @@ fn switch_profile<T: Transport>(
     let profile = load(&config.profile_dir.join(format!("{name}.json")))?;
     let allowed = AUTOMATIC.map(|table| config.writable.contains(&table).then_some(table));
     let tables: Vec<Table> = allowed.into_iter().flatten().collect();
-    restore(session, &profile.only(&tables)).map(drop)
+    let mut profile = profile.only(&tables);
+    let now = session
+        .read_table(Table::GameMode)
+        .map_err(|error| error.to_string())?;
+    profile.edit(Table::GameMode, |table| {
+        for byte in Performance::BYTES {
+            table[byte] = now[byte];
+        }
+    });
+    restore(session, &profile).map(drop)
 }
 
 fn load(path: &Path) -> Result<Backup, String> {

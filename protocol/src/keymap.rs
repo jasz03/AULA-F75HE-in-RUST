@@ -1,6 +1,6 @@
 //! Key records of tables 0x12 (base layer) and 0x16 (Fn layer), 4 bytes per key.
 
-use crate::Key;
+use crate::{Key, macros::MACRO_SLOTS};
 
 /// Records in table 0x18.
 pub(crate) const DKS_RECORDS: u8 = 64;
@@ -36,6 +36,10 @@ pub enum KeyAction {
     Unset,
     Key(u8),
     Media(u16),
+    /// One bit for each mouse button. All five were tested on the keyboard.
+    Mouse(u8),
+    /// Plays this macro of table 0x15 once.
+    Macro(u8),
     /// Stored on both keys of the pair.
     Socd {
         mode: SocdMode,
@@ -64,6 +68,8 @@ impl KeyAction {
         match (*record, mode) {
             ([0, 0, 0, 0], _) => Self::Unset,
             ([2, 0, usage, 0], _) if usage != 0 => Self::Key(usage),
+            ([1, 1, 1 | 2 | 4 | 8 | 16, 0], _) => Self::Mouse(record[2]),
+            ([6, slot, 0, 1], _) if usize::from(slot) < MACRO_SLOTS => Self::Macro(slot),
             ([3, low, high, 0], _) => Self::Media(u16::from_le_bytes([low, high])),
             ([11, 1..=4, first, second], Some(mode)) | ([12, 0, first, second], Some(mode)) => {
                 Self::Socd {
@@ -87,6 +93,8 @@ impl KeyAction {
                 let [low, high] = usage.to_le_bytes();
                 [3, low, high, 0]
             }
+            Self::Mouse(button) => [1, 1, button, 0],
+            Self::Macro(slot) => [6, slot, 0, 1],
             Self::Dks(record) => [8, record, 0, 0],
             Self::HoldTap { hold, tap, delay } => [9, hold, tap, delay],
             Self::Toggle(usage) => [10, usage, 0, 0],
@@ -106,11 +114,17 @@ impl KeyAction {
 
     /// What `key` does on the base layer from the factory.
     pub fn factory(key: &Key) -> Self {
-        match KEYS.iter().find(|(_, name)| *name == key.label) {
-            Some((0x3A..=0x45, _)) => Self::Unset,
-            Some((usage, _)) => Self::Key(*usage),
+        match Self::printed(key) {
+            Some(0x3A..=0x45) => Self::Unset,
+            Some(usage) => Self::Key(usage),
             None => Self::Key(FN),
         }
+    }
+
+    /// Usage of what is printed on `key`. `None` for Fn.
+    pub fn printed(key: &Key) -> Option<u8> {
+        let found = KEYS.iter().find(|(_, name)| *name == key.label);
+        found.map(|(usage, _)| *usage)
     }
 
     /// True for the Fn key and the keyboard's own functions. Changing those could lock
@@ -131,6 +145,10 @@ impl KeyAction {
                 .iter()
                 .find(|(u, _)| *u == usage)
                 .map(|(_, name)| *name),
+            Self::Mouse(button) => MOUSE
+                .iter()
+                .find(|(b, _)| *b == button)
+                .map(|(_, name)| *name),
             _ => None,
         }
     }
@@ -143,7 +161,8 @@ impl KeyAction {
     /// Every action that can be given to a key.
     pub fn choices() -> impl Iterator<Item = KeyAction> {
         let keys = KEYS.iter().map(|(usage, _)| Self::Key(*usage));
-        keys.chain(MEDIA.iter().map(|(usage, _)| Self::Media(*usage)))
+        keys.chain(MOUSE.iter().map(|(button, _)| Self::Mouse(*button)))
+            .chain(MEDIA.iter().map(|(usage, _)| Self::Media(*usage)))
     }
 }
 
@@ -177,6 +196,17 @@ const KEYS: &[(u8, &str)] = &[
 const MEDIA: &[(u16, &str)] = &[
     (0xE2, "Mute"), (0xE9, "Volume up"), (0xEA, "Volume down"), (0xCD, "Play/Pause"),
     (0xB5, "Next track"), (0xB6, "Previous track"), (0x192, "Calculator"),
+    (0x194, "My computer"), (0x18A, "Mail"), (0x224, "Browser back"), (0x225, "Browser forward"),
+    (0x223, "Browser home"), (0x227, "Browser refresh"), (0x221, "Browser search"),
+    (0x22A, "Browser favorites"),
+];
+
+const MOUSE: &[(u8, &str)] = &[
+    (1, "Left click"),
+    (2, "Right click"),
+    (4, "Middle click"),
+    (8, "Mouse back"),
+    (16, "Mouse forward"),
 ];
 
 #[cfg(test)]
@@ -200,6 +230,9 @@ mod tests {
             ([0x0A, 0x1B, 0, 0], KeyAction::Toggle(0x1B)),
             ([0x08, 1, 0, 0], KeyAction::Dks(1)),
             ([0x0C, 0, 0x11, 0x10], pair),
+            ([6, 2, 0, 1], KeyAction::Macro(2)),
+            ([1, 1, 8, 0], KeyAction::Mouse(8)),
+            ([3, 0x24, 2, 0], KeyAction::Media(0x224)),
         ] {
             assert_eq!(KeyAction::parse(&record), action);
             assert_eq!(action.to_bytes(), record);
@@ -214,6 +247,10 @@ mod tests {
             [8, 64, 0, 0],
             [8, 1, 1, 0],
             [10, 4, 1, 0],
+            [6, 100, 0, 1],
+            [6, 0, 0, 2],
+            [1, 1, 3, 0],
+            [2, 1, 6, 0],
         ] {
             assert_eq!(KeyAction::parse(&record), KeyAction::Other(record));
         }

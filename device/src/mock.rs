@@ -59,6 +59,12 @@ impl MockKeyboard {
         &self.tables[&table]
     }
 
+    /// Puts data on the keyboard as if another program had stored it.
+    pub fn set_table(&mut self, table: Table, data: &[u8]) {
+        assert_eq!(data.len(), table.size());
+        self.tables.insert(table, data.to_vec());
+    }
+
     /// Pretends to run another firmware. The bytes are as in the info table: 0x60, 1 is 1.60.
     pub fn set_firmware(&mut self, minor: u8, major: u8) {
         let info = self

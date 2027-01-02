@@ -76,6 +76,13 @@ impl Backup {
         self.tables.get(&table).map(Vec::as_slice)
     }
 
+    /// Changes a table of this copy. Does nothing if it is missing.
+    pub fn edit(&mut self, table: Table, edit: impl FnOnce(&mut [u8])) {
+        if let Some(data) = self.tables.get_mut(&table) {
+            edit(data);
+        }
+    }
+
     /// Tables the keyboard did not answer for.
     pub fn missing(&self) -> Vec<Table> {
         Table::ALL

@@ -4,6 +4,8 @@ use crate::gif_import::{Gif, KeyColors, MAX_FRAMES, MIN_DELAY};
 use protocol::{Rgb, keys};
 use std::time::Duration;
 
+/// Time of each frame of a ready-made motion.
+const MOTION_DELAY: Duration = Duration::from_millis(100);
 const FIRST_DELAY: Duration = Duration::from_millis(200);
 /// Frames that a blend puts between two others.
 pub const BLEND: usize = 4;
@@ -61,6 +63,19 @@ impl Animation {
                 .collect(),
             name: name.to_owned(),
             file: Some(gif.name),
+            ..Self::default()
+        }
+    }
+
+    /// A new animation without a name, so that it cannot replace a saved one.
+    pub fn from_motion(frames: Vec<KeyColors>) -> Self {
+        let delay = MOTION_DELAY;
+        Self {
+            frames: frames
+                .into_iter()
+                .map(|colors| Frame { colors, delay })
+                .collect(),
+            unsaved: true,
             ..Self::default()
         }
     }

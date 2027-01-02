@@ -1,7 +1,9 @@
 //! Edits that have not been applied yet.
 
 use crate::worker::Snapshot;
-use protocol::{Actuation, DeadZones, Dks, KeyAction, Lighting, Rgb};
+use protocol::{
+    Actuation, DeadZones, Dks, KeyAction, Lighting, MACRO_SPACE, Macro, Performance, Rgb,
+};
 use std::collections::BTreeMap;
 
 /// Color of a built-in effect. The keyboard never reports it, so the app can only
@@ -96,6 +98,7 @@ fn summary(other: &str, other_changed: bool, keys: usize) -> Option<String> {
 pub struct TriggerDraft {
     keys: BTreeMap<usize, Actuation>,
     dead_zones: Option<DeadZones>,
+    performance: Option<Performance>,
 }
 
 impl TriggerDraft {
@@ -127,8 +130,26 @@ impl TriggerDraft {
         self.dead_zones = (wanted != saved).then_some(wanted);
     }
 
+    pub fn changes_performance(&self) -> bool {
+        self.performance.is_some()
+    }
+
+    pub fn performance(&self, saved: Performance) -> Performance {
+        self.performance.unwrap_or(saved)
+    }
+
+    pub fn set_performance(&mut self, saved: Performance, wanted: Performance) {
+        self.performance = (wanted != saved).then_some(wanted);
+    }
+
     pub fn summary(&self) -> Option<String> {
-        summary("the dead zones", self.changes_dead_zones(), self.keys.len())
+        let (zones, performance) = (self.changes_dead_zones(), self.changes_performance());
+        let other = match (zones, performance) {
+            (true, true) => "the dead zones, the performance",
+            (false, true) => "the performance",
+            _ => "the dead zones",
+        };
+        summary(other, zones || performance, self.keys.len())
     }
 }
 
@@ -144,6 +165,7 @@ pub enum Layer {
 pub struct KeysDraft {
     keys: BTreeMap<(Layer, usize), KeyAction>,
     dks: BTreeMap<u8, Dks>,
+    macros: BTreeMap<u8, Macro>,
 }
 
 impl KeysDraft {
@@ -167,6 +189,11 @@ impl KeysDraft {
         if let KeyAction::Dks(record) = self.action(layer, saved, index) {
             self.dks.remove(&record);
         }
+        if let KeyAction::Macro(slot) = self.action(layer, saved, index)
+            && action != KeyAction::Macro(slot)
+        {
+            self.macros.remove(&slot);
+        }
         if saved[index] == action {
             self.keys.remove(&(layer, index));
         } else {
@@ -187,6 +214,71 @@ impl KeysDraft {
             self.dks.insert(number, dks);
             // The key counts as changed even if only its record is.
             self.keys.insert((Layer::Base, index), action);
+        }
+    }
+
+    /// Changed macros by their slot. An empty one frees its slot.
+    pub fn macros(&self) -> &BTreeMap<u8, Macro> {
+        &self.macros
+    }
+
+    pub fn macro_in(&self, saved: &Snapshot, slot: u8) -> Macro {
+        let edited = self.macros.get(&slot);
+        let found = edited.or_else(|| saved.macros.get(usize::from(slot)));
+        found.cloned().unwrap_or_default()
+    }
+
+    /// Whether a key plays this macro, on the keyboard or in the draft.
+    fn plays(&self, saved: &Snapshot, slot: u8) -> bool {
+        let action = KeyAction::Macro(slot);
+        self.keys.values().any(|a| *a == action)
+            || saved.base.contains(&action)
+            || saved.fn_layer.contains(&action)
+    }
+
+    fn slots(saved: &Snapshot) -> impl Iterator<Item = u8> {
+        0..saved.macros.len() as u8
+    }
+
+    pub fn free_slot(&self, saved: &Snapshot) -> Option<u8> {
+        let free = |slot: &u8| !self.plays(saved, *slot);
+        let empty = |slot: &u8| self.macro_in(saved, *slot).steps.is_empty();
+        Self::slots(saved)
+            .find(|slot| free(slot) && empty(slot))
+            .or_else(|| Self::slots(saved).find(free))
+    }
+
+    /// Most steps the macro in `slot` can have beside those that other keys play.
+    pub fn macro_room(&self, saved: &Snapshot, slot: u8) -> usize {
+        let others = Self::slots(saved).filter(|s| *s != slot && self.plays(saved, *s));
+        let used: usize = others.map(|s| self.macro_in(saved, s).size()).sum();
+        MACRO_SPACE.saturating_sub(used + 4) / 4
+    }
+
+    /// Gives a key of the base layer the macro `slot` with these steps. Macros that no key
+    /// plays make room if they have to.
+    pub fn set_macro(&mut self, saved: &Snapshot, index: usize, slot: u8, one: Macro) {
+        if one.steps.len() > self.macro_room(saved, slot) {
+            return;
+        }
+        let action = KeyAction::Macro(slot);
+        self.set(Layer::Base, &saved.base, index, action);
+        if saved.macros.get(usize::from(slot)) == Some(&one) {
+            self.macros.remove(&slot);
+        } else {
+            self.macros.insert(slot, one);
+            // The key counts as changed even if only its macro is.
+            self.keys.insert((Layer::Base, index), action);
+        }
+        let total: usize = Self::slots(saved)
+            .map(|s| self.macro_in(saved, s).size())
+            .sum();
+        if total > MACRO_SPACE {
+            let unused: Vec<u8> = Self::slots(saved)
+                .filter(|s| !self.plays(saved, *s) && !self.macro_in(saved, *s).steps.is_empty())
+                .collect();
+            self.macros
+                .extend(unused.into_iter().map(|slot| (slot, Macro::default())));
         }
     }
 

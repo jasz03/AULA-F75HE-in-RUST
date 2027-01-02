@@ -1,5 +1,5 @@
-//! Asks Windows which keys are down right now. Used only while the ripple runs. Nothing
-//! is recorded, and no keyboard hook is installed.
+//! Asks Windows which keys are down right now. Used only while the ripple runs and
+//! while the user records a macro. No keyboard hook is installed.
 
 use protocol::keys;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
